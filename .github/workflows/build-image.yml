@@ -161,4 +161,5 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
           repository: ${{ vars.DOCKERHUB_IMAGE }}
           short-description: Self-hosted Linux and Windows patch management with schedules, reboots, reports and Trivy scans.
-          readme-filepath: README.dockerhub.md
+          readme-filepath: README.md
+          enable-url-completion: true
