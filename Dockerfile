@@ -6,7 +6,7 @@ COPY worker/ worker/
 COPY scripts/build.mjs scripts/build.mjs
 RUN node scripts/build.mjs
 
-FROM ghcr.io/aquasecurity/trivy:0.76.2 AS trivy
+FROM ghcr.io/aquasecurity/trivy:0.77.0 AS trivy
 
 FROM node:24-bookworm-slim
 WORKDIR /app
