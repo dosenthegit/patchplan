@@ -1,4 +1,4 @@
-FROM node:24-bookworm-slim AS build
+FROM node:26-bookworm-slim AS build
 WORKDIR /app
 COPY package*.json ./
 COPY public/ public/
@@ -8,7 +8,7 @@ RUN node scripts/build.mjs
 
 FROM ghcr.io/aquasecurity/trivy:0.77.0 AS trivy
 
-FROM node:24-bookworm-slim
+FROM node:26-bookworm-slim
 WORKDIR /app
 ENV NODE_ENV=production
 COPY --from=trivy /usr/local/bin/trivy /usr/local/bin/trivy
