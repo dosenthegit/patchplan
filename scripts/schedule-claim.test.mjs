@@ -615,12 +615,13 @@ test('central Trivy accepts package evidence and completes a queued scan after a
 test('central scan cannot report success when the scanner reads fewer packages',async t=>{
   const folder=mkdtempSync(join(tmpdir(),'patchplan-test-scanner-'));
   t.after(()=>rmSync(folder,{recursive:true,force:true}));
-  const executable=join(folder,'trivy');
+  const executable=join(folder,'trivy'), publicCA=join(folder,'public.pem');
+  writeFileSync(publicCA,rootCertificates[0]);
   writeFileSync(executable,`#!/bin/sh
 printf '%s' '{"Results":[{"Class":"os-pkgs","Packages":[{"Name":"curl"}]}]}'
 `,{mode:0o700});
   const result=await scanPackageEvidence({distro:'ubuntu',release:'24.04',arch:'amd64',state:'complete',
-    packages:[['curl','1','amd64','curl','1','',''],['bash','2','amd64','bash','2','','']]},executable,folder);
+    packages:[['curl','1','amd64','curl','1','',''],['bash','2','amd64','bash','2','','']]},executable,folder,{publicCA});
   assert.equal(result.status,'partial');
   assert.equal(result.packages,2);
 });
@@ -628,7 +629,8 @@ printf '%s' '{"Results":[{"Class":"os-pkgs","Packages":[{"Name":"curl"}]}]}'
 test('Trivy uses the data cache for temporary downloads and reports sanitized storage errors',async t=>{
   const folder=mkdtempSync(join(tmpdir(),'patchplan-test-scanner-'));
   t.after(()=>rmSync(folder,{recursive:true,force:true}));
-  const executable=join(folder,'trivy');
+  const executable=join(folder,'trivy'), publicCA=join(folder,'public.pem');
+  writeFileSync(publicCA,rootCertificates[0]);
   writeFileSync(executable,`#!/bin/sh
 [ "$TMPDIR" = "$PWD" ] || exit 99
 case "$TMPDIR" in "$3"/work-*) ;; *) exit 98 ;; esac
@@ -636,7 +638,7 @@ printf '%s' 'failed to download: no space left on device (private registry metad
 exit 1
 `,{mode:0o700});
   const result=await scanPackageEvidence({distro:'ubuntu',release:'24.04',arch:'amd64',state:'complete',
-    packages:[['curl','1','amd64','curl','1','','']]},executable,folder);
+    packages:[['curl','1','amd64','curl','1','','']]},executable,folder,{publicCA});
   assert.equal(result.status,'failed');
   assert.match(result.reason,/ran out of space/);
   assert.doesNotMatch(result.reason,/private/);
