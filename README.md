@@ -15,7 +15,7 @@ Enterprise is the default. Keep the published backend port private. The Compose 
 
 ### Deploy a published image
 
-Set `PATCHPLAN_IMAGE` in `.env` to your published image, for example `ghcr.io/owner/patchplan:latest` or `owner/patchplan:latest` for Docker Hub. Authenticate to a private registry with a pull-only credential on the Docker host. Then run:
+Set `PATCHPLAN_IMAGE` in `.env` to `d0sn/patchplan:latest` for Docker Hub or `ghcr.io/dosenthegit/patchplan:latest` for GitHub Container Registry. Authenticate to a private registry with a pull-only credential on the Docker host. Then run:
 
 ```bash
 docker compose pull --policy always workspace &&
@@ -157,33 +157,11 @@ PATCHPLAN_SMTP_PASSWORD_FILE=/run/secrets/patchplan-smtp-password
 
 Mount the password file read-only, or set `PATCHPLAN_SMTP_PASSWORD` in private deployment configuration. For an unauthenticated relay, leave both credential fields empty. Use `starttls` or `tls` for encrypted delivery. Enterprise requires encryption. Home also accepts an unauthenticated `plain` relay on an isolated network. Check **Delivery history** for acceptance, partial rejection, failure or an unconfirmed outcome.
 
-## GitHub Actions and registry publishing
-
-Push the repository, including `.github`, to GitHub and enable Actions. Protect the default branch and keep deployment secrets, certificates and database backups outside the repository. `.env.example` is the configuration template.
-
-**Patchplan container** tests pull requests. It publishes the tested image on pushes to the default branch, on manual runs from that branch, and on Mondays at **03:17 Europe/Stockholm**. Each publish run resolves updates within the declared npm ranges, audits runtime dependencies at high severity or above, and pulls the current base image before building. The publish gate also checks tracked files and Git history for secrets and runs server, Windows PowerShell and container smoke tests. Dependabot opens reviewable npm, Docker and GitHub Actions updates.
-
-The default registry is **GHCR**, using the workflow's `GITHUB_TOKEN` with package write access. For an existing package, grant the repository Actions write access to it. Published tags are `latest` and `build-<run-id>-<attempt>`. The image contains the lockfile used for that build, and the image label `io.patchplan.npm-lock.sha256` records its checksum.
-
-To also publish to **Docker Hub**, create the destination repository and add these GitHub Actions settings:
-
-| Setting | Type | Value |
-| --- | --- | --- |
-| `DOCKERHUB_IMAGE` | Repository variable | `namespace/repository` with no tag |
-| `DOCKERHUB_USERNAME` | Repository variable | Docker Hub login name |
-| `DOCKERHUB_TOKEN` | Repository secret | Token allowed to push to the destination |
-
-After a successful Docker Hub image push, the workflow also updates the Docker Hub repository overview from [`README.dockerhub.md`](README.dockerhub.md). This shorter, container-focused guide is kept separate from the full project README.
-
-Pick the intended registry visibility before publishing. Open **Actions → Patchplan container → Run workflow** on the default branch to verify the first publication. A successful publish makes the image available in the registry. Run the deployment command on the Docker host to apply it.
-
-In **Scheduling**, the target summary identifies missing registrations, channels awaiting first contact and stale contacts using the workspace contact threshold. Under **Run history → View host results**, filter by hostname and outcome across the entire run. Manual release preserves the original agent report alongside the operator note.
-
-### Vulnerability reports
+## Vulnerability reports
 
 In **Administration → Reports → New report**, select **Vulnerabilities (Linux)**. Filter by site, environment or host group. Download the PDF, send it through configured SMTP, or schedule delivery. Each PDF uses the latest stored Trivy scan per Linux host and includes scan coverage and severity-ranked findings with installed and fixed versions when available. Tables show up to 500 records and indicate truncation.
 
-### Scheduled Trivy scans
+## Scheduled Trivy scans
 
 In **Scheduling → New schedule**, choose **Trivy vulnerability scan** and select Linux hosts or a host group. Set the Stockholm start time, recurrence, start window and concurrency limit. The Linux agent supplies package evidence and Patchplan scans it centrally. Scheduling tracks each host through completion. Open **Vulnerabilities** for findings. Existing per-host scan intervals remain active independently.
 
