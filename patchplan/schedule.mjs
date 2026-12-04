@@ -1,0 +1,806 @@
+import { vulnerabilities } from './vulnerabilities.mjs';
+import { patchManagement, patchChannels, isPatchPackage } from './patch-management.mjs';
+import { inventories, normalizeInventory } from './inventory.mjs';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+
+const minute = 60_000;
+const stockholm = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Europe/Stockholm', year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+});
+const windows = ['windows-update', 'winget'];
+const operations = ['linux', ...windows, 'reboot', 'trivy'];
+const digest = value => createHash('sha256').update(value).digest();
+export class InputError extends Error {
+  constructor(message, status = 400) { super(message); this.status = status; }
+}
+const requireValue = (ok, message) => { if (!ok) throw new InputError(message); };
+const text = (value, limit) => typeof value === 'string' ? value.trim().slice(0, limit) : '';
+export const wallTime = t => stockholm.format(new Date(t)).replace(' ', 'T');
+
+export function wallToInstant(wall) {
+  const utc = Date.parse(wall + ':00Z');
+  if (!Number.isFinite(utc)) return null;
+  // Stockholm uses UTC+01 and UTC+02. Choose the first occurrence when clocks go back.
+  return [utc - 120 * minute, utc - 60 * minute].find(t => wallTime(t) === wall) ?? null;
+}
+
+export function nextDue(wall, repeat, after) {
+  const anchor = Date.parse(wall + ':00Z');
+  const currentCivil = Date.parse(wallTime(after) + ':00Z');
+  const step = (repeat === 'weekly' ? 7 : 1) * 1440 * minute;
+  let index = Math.max(0, Math.floor((currentCivil - anchor) / step) - 1);
+  while (true) {
+    const candidate = new Date(anchor + index++ * step).toISOString().slice(0, 16);
+    const instant = wallToInstant(candidate);
+    if (instant !== null && instant > after) return instant;
+  }
+}
+
+function packageSelection(action, input) {
+  requireValue(input == null || typeof input==='string' && input.length<=4000,'Enter a package list of at most 4,000 characters.');
+  const ids = (input ?? '').trim().split(/[\s,;]+/).filter(Boolean);
+  const selected = [...new Set(action==='windows-update' ? ids.map(id=>id.toUpperCase()) : ids)];
+  requireValue(selected.length <= 50 && selected.every(item => isPatchPackage(action,item)), 'Enter valid package IDs or KB numbers. A job can target up to 50 packages.');
+  return selected;
+}
+
+export function scheduler(db, clock = Date.now, {enterprise = false, agentRelease, autoUpdate = false, runtimeBundle, centralTrivy = false} = {}) {
+  db.exec('PRAGMA foreign_keys=ON;');
+  db.exec(readFileSync(new URL('./drizzle/0001_scheduler.sql', import.meta.url), 'utf8'));
+  const query = sql => db.prepare(sql);
+  function transaction(work) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = work();
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  transaction(() => {
+    const version=query('PRAGMA user_version').get().user_version;
+    if (version < 1) db.exec(readFileSync(new URL('./drizzle/0003_schedule_management.sql', import.meta.url), 'utf8'));
+    if (version < 2) db.exec(readFileSync(new URL('./drizzle/0007_job_reservations.sql', import.meta.url), 'utf8'));
+  });
+
+  function existingPlan(value) {
+    const plan = query('SELECT * FROM schedule_plan WHERE id=? AND deleted=0').get(text(value,80));
+    if (!plan) throw new InputError('Schedule not found.',404);
+    return plan;
+  }
+
+  function requireRevision(plan, revision) {
+    if (!Number.isInteger(revision) || plan.revision !== revision) {
+      throw new InputError('The schedule has changed. Refresh the list and reopen the schedule.',409);
+    }
+  }
+
+  function workspace() {
+    const row = query('SELECT payload FROM rollout_workspace WHERE id = 1').get();
+    return row ? JSON.parse(row.payload) : {hosts:[]};
+  }
+  function contactThreshold(data) {
+    const hours = Number(data.threshold);
+    return Number.isInteger(hours) && hours>=1 && hours<=8760 ? hours : 48;
+  }
+  const hosts = () => workspace().hosts;
+  db.exec(readFileSync(new URL('./drizzle/0002_inventory.sql', import.meta.url), 'utf8'));
+  db.exec(readFileSync(new URL('./drizzle/0004_patch_management.sql', import.meta.url), 'utf8'));
+  db.exec(readFileSync(new URL('./drizzle/0006_agent_enrollment.sql',import.meta.url),'utf8'));
+  db.exec(readFileSync(new URL('./drizzle/0008_host_removal.sql',import.meta.url),'utf8'));
+  if (!query('PRAGMA table_info(runner_inventory)').all().some(column=>column.name==='scan_requested')) {
+    db.exec('ALTER TABLE runner_inventory ADD COLUMN scan_requested INTEGER');
+  }
+  transaction(()=>{
+    const columns = new Set(query('PRAGMA table_info(schedule_runner)').all().map(row=>row.name));
+    if (!columns.has('agent_version')) db.exec('ALTER TABLE schedule_runner ADD COLUMN agent_version TEXT');
+    if (!columns.has('update_requested')) db.exec('ALTER TABLE schedule_runner ADD COLUMN update_requested INTEGER');
+  });
+  const registeredRunners=`SELECT r.host,r.channel,r.last_seen,r.agent_version,r.update_requested FROM schedule_runner r
+    WHERE EXISTS(SELECT 1 FROM agent_identity i WHERE i.host=r.host AND i.channel=r.channel)=${Number(enterprise)}`;
+  db.exec(readFileSync(new URL('./drizzle/0009_host_boot.sql',import.meta.url),'utf8'));
+  db.exec(`INSERT INTO host_boot(host,boot)
+    SELECT i.host,MAX(json_extract(i.payload,'$.system.boot'))
+    FROM runner_inventory i JOIN (${registeredRunners}) r ON r.host=i.host AND r.channel=i.channel
+    WHERE r.last_seen>=i.received AND json_type(i.payload,'$.system.boot')='integer'
+      AND json_extract(i.payload,'$.system.boot') BETWEEN 1 AND i.received
+    GROUP BY i.host
+    ON CONFLICT(host) DO UPDATE SET boot=MAX(host_boot.boot,excluded.boot)`);
+  const trivy = vulnerabilities(db,centralTrivy);
+  const inventory = inventories(db,hosts,clock,registeredRunners);
+  const patches = patchManagement(db,registeredRunners,clock);
+  const channelFor = (action, host) => action === 'reboot'
+    ? (host.os === 'Linux' ? 'linux' : 'windows-update') : action;
+
+  const removing = host => Boolean(query('SELECT 1 FROM host_removal WHERE host=?').get(host));
+  const blocking = host => Boolean(query("SELECT 1 FROM schedule_result WHERE host=? AND state IN ('running','unknown') LIMIT 1").get(host));
+
+  function rebootRequiredHosts() {
+    const rows = query(`
+      WITH required AS (
+        SELECT q.host, MAX(q.finished) AS reported
+        FROM schedule_result q JOIN schedule_run r ON r.id=q.run_id
+        WHERE r.action<>'reboot' AND json_type(q.report,'$.reboot')='true'
+        GROUP BY q.host
+      )
+      SELECT required.host FROM required
+      WHERE NOT EXISTS (
+        SELECT 1 FROM schedule_result q JOIN schedule_run r ON r.id=q.run_id
+        WHERE q.host=required.host AND r.action='reboot' AND q.state='verified' AND q.finished>required.reported
+      ) AND NOT EXISTS (
+        SELECT 1 FROM host_boot b WHERE b.host=required.host AND b.boot>required.reported
+      )`).all();
+    const recorded = new Set(rows.map(row=>row.host));
+    return hosts().filter(host=>recorded.has(host.id)).map(host=>host.id);
+  }
+
+  function rolloutStatuses(now) {
+    const scans = inventory.dashboard({rollout:true}).details;
+    const runners = Map.groupBy(listRunners(),row=>row.host);
+    const restarts = new Set(rebootRequiredHosts());
+    const boots = new Map(query('SELECT host,boot FROM host_boot').all().map(row=>[row.host,row.boot]));
+    const work = Map.groupBy(query("SELECT host,state FROM schedule_result WHERE state IN ('running','unknown')").all(),row=>row.host);
+    const latest = Map.groupBy(query(`
+      SELECT host,channel,state,finished,action FROM (
+        SELECT q.host,q.channel,q.state,q.finished,r.action,ROW_NUMBER() OVER (
+          PARTITION BY q.host,r.action ORDER BY q.finished DESC,r.due DESC,r.rowid DESC
+        ) AS position
+        FROM schedule_result q JOIN schedule_run r ON r.id=q.run_id
+        WHERE r.action<>'trivy' AND q.state IN ('installed','verified','noop','failed','action','missed')
+      ) WHERE position=1`).all(),row=>row.host);
+    const timeout = contactThreshold(workspace())*3600000;
+    const statuses = scans.map(scan=>{
+      const agents = (runners.get(scan.id) ?? []).filter(row=>scan.os==='Linux' ? row.channel==='linux' : windows.includes(row.channel));
+      const required = scan.os==='Linux' ? 'linux' : 'windows-update';
+      const active = work.get(scan.id) ?? [];
+      const last = latest.get(scan.id) ?? [];
+      const unresolved = last.filter(row=>['failed','action','missed'].includes(row.state) &&
+        agents.some(agent=>agent.channel===row.channel) &&
+        (row.action==='reboot' ? (boots.get(scan.id) ?? 0)<=row.finished : (scan.cleanScans[row.channel] ?? 0)<=row.finished));
+      const status = (state,reason,verified=null) => ({host:scan.id,os:scan.os,state,reason,verified,reportedOsVersion:scan.reportedOsVersion});
+      if (active.some(row=>row.state==='unknown')) return status('Action required','A maintenance job has no confirmed result.');
+      if (active.some(row=>row.state==='running')) return status('Started','Maintenance is in progress.');
+      if (!agents.length) return status('Planned','No agent is registered.');
+      if (restarts.has(scan.id)) return status('Action required','The host requires a reboot.');
+      if (unresolved.some(row=>row.state==='failed')) return status('Failed','A maintenance job failed.');
+      if (unresolved.length) return status('Action required','A maintenance job needs attention.');
+      if (!agents.some(row=>row.channel===required)) return status('Action required','The required operating system agent is missing.');
+      if (agents.some(row=>row.last_seen && now-row.last_seen>timeout)) return status('Action required','An agent has stopped reporting.');
+      if (!agents.some(row=>row.last_seen)) return status('Started','Waiting for the first agent contact.');
+      if (scan.scanFailed) return status('Action required','A patch inventory scan could not be completed.');
+      if (scan.status==='pending') return status('Action required','Patch updates are available.');
+      if (scan.complete && agents.every(row=>row.last_seen)) {
+        return status('Verified','Agent contact and patch inventory are current.',scan.received);
+      }
+      return status('Installed','Waiting for a complete and current patch inventory.');
+    });
+    return {statuses,rebootRequired:[...restarts]};
+  }
+
+  function finalizeRemoval(request, now, forced = false) {
+    const row=query('SELECT revision,payload FROM rollout_workspace WHERE id=1').get();
+    const workspace=JSON.parse(row.payload);
+    workspace.hosts=workspace.hosts.filter(host=>host.id!==request.host);
+    (workspace.history ??= []).unshift({time:new Date(now).toISOString(),title:forced?'Host force-removed':'Host removed',detail:request.hostname});
+    query('UPDATE rollout_workspace SET revision=revision+1,payload=? WHERE id=1').run(JSON.stringify(workspace));
+    for (const table of ['schedule_runner','agent_identity','agent_enrollment','runner_inventory','host_boot','trivy_scan']) {
+      query('DELETE FROM '+table+' WHERE host=?').run(request.host);
+    }
+    const affected=query(`SELECT p.id,p.targets FROM schedule_plan p WHERE p.deleted=0
+      AND EXISTS(SELECT 1 FROM json_each(p.targets) t WHERE json_extract(t.value,'$.id')=?)`).all(request.host);
+    for (const plan of affected) {
+      const remaining=JSON.parse(plan.targets).filter(target=>target.id!==request.host);
+      query(`UPDATE schedule_plan SET targets=?, revision=revision+1,
+        cancelled=CASE WHEN ?=0 THEN 1 ELSE cancelled END,
+        next_due=CASE WHEN ?=0 THEN NULL ELSE next_due END WHERE id=?`)
+        .run(JSON.stringify(remaining),remaining.length,remaining.length,plan.id);
+    }
+    query('UPDATE host_removal SET finished=? WHERE id=?').run(now,request.id);
+  }
+
+  function requestRemoval(body, now) {
+    return transaction(()=>{
+      const previous=query('SELECT id,finished FROM host_removal WHERE host=?').get(text(body.host,80));
+      if (previous) return previous;
+      const host=hosts().find(h=>h.id===body.host);
+      requireValue(host && body.confirmed===true,'Select a host and confirm its removal.');
+      requireValue(!blocking(host.id),'This host has running or unconfirmed maintenance. Resolve it before requesting removal.');
+      const id=randomUUID();
+      query('INSERT INTO host_removal(id,host,hostname,requested) VALUES(?,?,?,?)').run(id,host.id,host.name,now);
+      const channels=query('SELECT channel FROM schedule_runner WHERE host=? ORDER BY channel').all(host.id);
+      for (const {channel} of channels) {
+        query("INSERT INTO host_removal_channel(removal_id,channel,state,updated) VALUES(?,?,'waiting',?)").run(id,channel,now);
+      }
+      query('DELETE FROM agent_enrollment WHERE host=?').run(host.id);
+      query("UPDATE schedule_result SET state='cancelled',finished=? WHERE host=? AND state='waiting'").run(now,host.id);
+      if (!channels.length) finalizeRemoval({id,host:host.id,hostname:host.name},now);
+      return {id,finished:channels.length?null:now};
+    });
+  }
+
+  function forceRemoval(body, now) {
+    return transaction(()=>{
+      const request=query('SELECT * FROM host_removal WHERE host=?').get(text(body.host,80));
+      requireValue(request && body.confirmed===true && body.removalId===request.id,
+        'Open the pending removal and confirm that the host should be removed without agent confirmation.');
+      if (request.finished!==null) return {finished:request.finished};
+      requireValue(!blocking(request.host),'This host has running or unconfirmed maintenance. Resolve it before forcing removal.');
+      query(`UPDATE schedule_result SET state='cancelled',finished=?,reservation=NULL,reservation_expires=NULL
+        WHERE host=? AND state='waiting'`).run(now,request.host);
+      query(`UPDATE host_removal_channel SET state='abandoned',detail='Agent cleanup not confirmed',updated=?
+        WHERE removal_id=? AND state<>'done'`).run(now,request.id);
+      finalizeRemoval(request,now,true);
+      return {finished:now};
+    });
+  }
+
+  function confirmLocalRemoval(body, now) {
+    return transaction(()=>{
+      const request=query('SELECT * FROM host_removal WHERE host=?').get(text(body.host,80));
+      requireValue(request && body.confirmed===true,'Select a pending host removal and confirm local cleanup.');
+      const channelId=text(body.channel,30);
+      const channel=query('SELECT state FROM host_removal_channel WHERE removal_id=? AND channel=?')
+        .get(request.id,channelId);
+      requireValue(channel && ['sent','failed','done'].includes(channel.state),
+        'Only a dispatched removal can be confirmed manually.');
+      if (request.finished || channel.state==='done') return {finished:request.finished};
+      requireValue(!blocking(request.host),'This host has running or unconfirmed maintenance.');
+      query("UPDATE host_removal_channel SET state='done',detail='Confirmed by administrator',updated=? WHERE removal_id=? AND channel=?")
+        .run(now,request.id,channelId);
+      const pending=query("SELECT 1 FROM host_removal_channel WHERE removal_id=? AND state<>'done' LIMIT 1").get(request.id);
+      if (!pending) finalizeRemoval(request,now);
+      return {finished:pending?null:now};
+    });
+  }
+
+  function removalPoll(runner, now, body, request) {
+    if (request.finished) return {job:null};
+    const channel=query('SELECT state FROM host_removal_channel WHERE removal_id=? AND channel=?').get(request.id,runner.channel);
+    if (!channel || channel.state==='done') return {job:null};
+    const result=body.removalResult;
+    if (result !== undefined) {
+      requireValue(result?.id===request.id && ['sent','failed'].includes(channel.state) && typeof result.ok==='boolean',
+        'No matching agent removal request.');
+      query('UPDATE host_removal_channel SET state=?,detail=?,updated=? WHERE removal_id=? AND channel=?')
+        .run(result.ok?'done':'failed',result.ok?'':text(result.detail,240),now,request.id,runner.channel);
+      const pending=query("SELECT 1 FROM host_removal_channel WHERE removal_id=? AND state<>'done' LIMIT 1").get(request.id);
+      if (!pending) finalizeRemoval(request,now);
+      return {job:null,accepted:true};
+    }
+    if (body.supportsRemoval !== true) {
+      if (channel.state==='waiting') query("UPDATE host_removal_channel SET state='upgrade',updated=? WHERE removal_id=? AND channel=?")
+        .run(now,request.id,runner.channel);
+      return {job:null};
+    }
+    if (blocking(runner.host)) return {job:null};
+    if (['waiting','upgrade'].includes(channel.state)) {
+      query("UPDATE host_removal_channel SET state='sent',updated=? WHERE removal_id=? AND channel=?")
+        .run(now,request.id,runner.channel);
+    }
+    return {job:null,removal:{id:request.id}};
+  }
+
+  function removalList() {
+    return query(`SELECT r.id,r.host,r.hostname,r.requested,r.finished,c.channel,c.state,c.detail,c.updated
+      FROM host_removal r LEFT JOIN host_removal_channel c ON c.removal_id=r.id
+      WHERE r.finished IS NULL ORDER BY r.requested DESC,c.channel`).all();
+  }
+
+  function planValues(body, now, existing, immediate = false) {
+    const inventory = hosts();
+    const name = text(body.name, 160);
+    const action = body.action, wall = body.wall, repeat = body.repeat;
+    const window = body.window, parallel = body.parallel;
+    requireValue(name && operations.includes(action), 'Enter a job name and action.');
+    const needsStart = !existing || existing.next_due !== null || body.reschedule === true;
+    const first = immediate ? now : needsStart && typeof wall === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(wall) ? wallToInstant(wall) : null;
+    requireValue(immediate || !needsStart || first !== null && first > now, 'Enter a valid future start time in Europe/Stockholm.');
+    requireValue(['once','daily','weekly'].includes(repeat), 'Select a valid recurrence.');
+    requireValue(Number.isInteger(window) && window >= 5 && window <= 720, 'The start window must be 5–720 minutes.');
+    requireValue(Number.isInteger(parallel) && parallel >= 1 && parallel <= 100, 'The concurrency limit must be 1–100.');
+    const packages = packageSelection(action, body.packages);
+    requireValue(['reboot','trivy'].includes(action) || packages.length || body.all === true, 'Enter packages or KBs, or confirm that all available updates should be installed.');
+    requireValue(action !== 'reboot' || !needsStart || body.confirmReboot === true, 'Confirm that the job may restart the hosts.');
+    const excluded = new Set(query('SELECT host FROM host_removal').all().map(row=>row.host));
+    let targets;
+    if (body.scope === 'selected' && Array.isArray(body.targets)) {
+      const selected = new Set(body.targets);
+      targets = inventory.filter(h => selected.has(h.id));
+      requireValue(targets.length === selected.size, 'One of the hosts is no longer in the inventory.');
+    } else if (body.scope === 'group') {
+      requireValue(typeof body.group === 'string' && body.group.length && typeof body.site === 'string' && typeof body.env === 'string',
+        'Select a host group and valid environment filters.');
+      targets = inventory.filter(h => h.group === body.group && (!body.site || h.site === body.site) && (!body.env || h.env === body.env) &&
+        (action === 'reboot' || h.os === (['linux','trivy'].includes(action) ? 'Linux' : 'Windows')) && !excluded.has(h.id));
+    } else throw new InputError('Select individual hosts or a host group.');
+    requireValue(!targets.some(target=>excluded.has(target.id)), 'A target host is being removed. Exclude it from this schedule.');
+    requireValue(targets.length && targets.length <= 10000, 'Select between 1 and 10,000 hosts.');
+    requireValue(action === 'reboot' || targets.every(h => h.os === (['linux','trivy'].includes(action) ? 'Linux' : 'Windows')),
+      'The selected hosts do not match the operating system for this action.');
+    const snapshot = targets.map(h => ({ id:h.id, name:h.name, channel:channelFor(action,h) }));
+    return [name,action,JSON.stringify(packages),JSON.stringify(snapshot),needsStart ? wall : existing.wall,
+      repeat,window,parallel,needsStart ? first : null];
+  }
+
+  function addPlan(body, now, immediate = false) {
+    const fields = planValues(body,now,undefined,immediate);
+    const id = randomUUID();
+    query('INSERT INTO schedule_plan (id,name,action,packages,targets,wall,repeat,window_minutes,parallel,next_due) VALUES (?,?,?,?,?,?,?,?,?,?)')
+      .run(id,...fields);
+    return { id };
+  }
+
+  function planPatch(body, now) {
+    const {channel, package:packageId, when, selected, requestId} = body;
+    requireValue(patchChannels.includes(channel) && isPatchPackage(channel,packageId), 'The patch has no unambiguous package ID.');
+    requireValue(when === 'now' || when === 'scheduled', 'Choose an immediate or scheduled start.');
+    requireValue(typeof requestId === 'string' && /^[a-f0-9-]{36}$/.test(requestId), 'Invalid job ID.');
+    requireValue(Array.isArray(selected) && selected.length > 0 && selected.length <= 10000 &&
+      selected.every(item=>typeof item?.host === 'string' && typeof item?.version === 'string'), 'Select at least one host.');
+    const expected = new Map(selected.map(item=>[item.host,item.version]));
+    requireValue(expected.size===selected.length, 'The same host was selected more than once.');
+    const fingerprint = digest(JSON.stringify([channel,packageId,when,body.wall,body.parallel,
+      [...expected].sort(([a],[b])=>a.localeCompare(b))])).toString('hex');
+    return transaction(() => {
+      const earlier = query('SELECT fingerprint,plan_id FROM patch_management_request WHERE id=?').get(requestId);
+      if (earlier) {
+        if (earlier.fingerprint !== fingerprint) throw new InputError('The job has already been submitted. Reopen the patch to schedule another job.',409);
+        return {id:earlier.plan_id};
+      }
+      const offers = patches.selected(channel,packageId,[...expected.keys()]);
+      if (offers.length !== expected.size || offers.some(item=>!item.selectable || item.version!==expected.get(item.host))) {
+        throw new InputError('A patch report or agent registration has changed. Reload the patch list and select the hosts again.',409);
+      }
+      const immediate = when==='now';
+      const plan = addPlan({
+        name:packageId,action:channel,packages:packageId,scope:'selected',targets:[...expected.keys()],
+        wall:immediate?wallTime(now):body.wall,repeat:'once',window:60,parallel:body.parallel
+      },now,immediate);
+      query('INSERT INTO patch_management_request (id,fingerprint,plan_id) VALUES (?,?,?)').run(requestId,fingerprint,plan.id);
+      return plan;
+    });
+  }
+
+  function editPlan(body, now) {
+    return transaction(() => {
+      const current = existingPlan(body.id);
+      requireRevision(current,body.revision);
+      const fields = planValues(body,now,current);
+      const cancelled = fields.at(-1) === null ? current.cancelled : 0;
+      query(`UPDATE schedule_plan SET name=?,action=?,packages=?,targets=?,wall=?,repeat=?,window_minutes=?,parallel=?,
+        next_due=?,cancelled=?,revision=revision+1 WHERE id=?`).run(...fields,cancelled,current.id);
+      return {id:current.id};
+    });
+  }
+
+  function endPlan(body, now, deleting) {
+    return transaction(() => {
+      const plan = existingPlan(body.id);
+      if (deleting || body.revision !== undefined) requireRevision(plan,body.revision);
+      query('UPDATE schedule_plan SET cancelled=1,deleted=?,next_due=NULL,revision=revision+1 WHERE id=?').run(deleting ? 1 : 0,plan.id);
+      query("UPDATE schedule_result SET state='cancelled',finished=? WHERE state='waiting' AND run_id IN (SELECT id FROM schedule_run WHERE plan_id=?)")
+        .run(now,plan.id);
+      return {ok:true};
+    });
+  }
+
+  function tick(now = clock()) {
+    transaction(() => {
+      query(`UPDATE schedule_result SET state='failed',finished=?,reservation=NULL,report=?
+        WHERE state='running' AND channel='trivy' AND NOT EXISTS (
+          SELECT 1 FROM trivy_scan s WHERE s.host=schedule_result.host AND s.lease=schedule_result.reservation AND s.expires>?
+        )`).run(now,JSON.stringify({message:'Trivy scan expired before a result was received.'}),now);
+      query("UPDATE schedule_result SET state='unknown',finished=?,report=? WHERE state='running' AND channel<>'trivy' AND started < ?")
+        .run(now,JSON.stringify({message:'The agent provided no final result within 12 hours. Check the host before rescheduling.'}),now-12*60*minute);
+      query("UPDATE schedule_result SET state='missed',finished=? WHERE state='waiting' AND run_id IN (SELECT id FROM schedule_run WHERE deadline <= ?)").run(now,now);
+      const due = query('SELECT * FROM schedule_plan WHERE cancelled=0 AND deleted=0 AND next_due <= ?').all(now);
+      if (!due.length) return;
+      const excluded=new Set(query('SELECT host FROM host_removal').all().map(row=>row.host));
+      const activeHosts=new Set(hosts().map(host=>host.id).filter(id=>!excluded.has(id)));
+      for (const plan of due) {
+        const targets=JSON.parse(plan.targets).filter(target=>activeHosts.has(target.id));
+        query('UPDATE schedule_plan SET next_due=?,revision=revision+1 WHERE id=?')
+          .run(plan.repeat === 'once' ? null : nextDue(plan.wall,plan.repeat,now),plan.id);
+        if (!targets.length) continue;
+        const starts = [plan.next_due];
+        const duration = plan.window_minutes*minute;
+        if (plan.repeat!=='once' && plan.next_due+duration<=now) {
+          const openStart = nextDue(plan.wall,plan.repeat,now-duration);
+          if (openStart>plan.next_due && openStart<=now) starts.push(openStart);
+        }
+        const insert = query('INSERT INTO schedule_result (run_id,host,hostname,channel,state,finished) VALUES (?,?,?,?,?,?)');
+        for (const dueAt of starts) {
+          const run = randomUUID(), deadline = dueAt+duration;
+          query('INSERT INTO schedule_run (id,plan_id,due,deadline,name,action,packages,parallel) VALUES (?,?,?,?,?,?,?,?)')
+            .run(run,plan.id,dueAt,deadline,plan.name,plan.action,plan.packages,plan.parallel);
+          for (const target of targets) {
+            insert.run(run,target.id,target.name,target.channel,deadline>now?'waiting':'missed',deadline>now?null:now);
+          }
+        }
+
+      }
+    });
+  }
+
+  function nextJob(host,channel,now) {
+      return query(`
+        SELECT q.run_id,r.action,r.packages,r.deadline FROM schedule_result q
+        JOIN schedule_run r ON r.id=q.run_id
+        WHERE q.host=? AND q.channel=? AND q.state='waiting' AND r.deadline>?
+          AND NOT EXISTS (SELECT 1 FROM schedule_result active WHERE active.host=q.host
+            AND (active.state IN ('running','unknown') OR (active.state='waiting' AND active.reservation_expires>?)))
+          AND (SELECT count(*) FROM schedule_result active WHERE active.run_id=q.run_id
+            AND (active.state IN ('running','unknown') OR (active.state='waiting' AND active.reservation_expires>?))) < r.parallel
+        ORDER BY r.due,r.id LIMIT 1
+      `).get(host,channel,now,now,now);
+  }
+
+  function poll(runner, now, body) {
+    tick(now);
+    return transaction(() => {
+      query('UPDATE schedule_runner SET last_seen=? WHERE host=? AND channel=?').run(now,runner.host,runner.channel);
+      const removal=query('SELECT * FROM host_removal WHERE host=?').get(runner.host);
+      if (removal) {
+        if (body.claim !== undefined) return {accepted:false};
+        return removalPoll(runner,now,body,removal);
+      }
+      if (body.claim !== undefined) return confirmReservation(runner, now, body.claim);
+      let inventoryAccepted;
+      if (body.inventory !== undefined) {
+        const snapshot = normalizeInventory(body.inventory);
+        if (snapshot) inventory.save(runner,snapshot,now);
+        inventoryAccepted = Boolean(snapshot);
+      }
+      const inventoryFields = { inventoryDue:inventory.due(runner,now,body), inventoryAccepted };
+      const candidate=nextJob(runner.host,runner.channel,now);
+      if (!candidate) return { job:null, ...inventoryFields };
+      const job={id:candidate.run_id,action:candidate.action,packages:JSON.parse(candidate.packages),deadline:candidate.deadline};
+      if (body.reserveJob === true) {
+        job.reservation=randomBytes(16).toString('hex');
+        query("UPDATE schedule_result SET reservation=?,reservation_expires=? WHERE run_id=? AND host=?")
+          .run(job.reservation,Math.min(now+2*minute,job.deadline),job.id,runner.host);
+      } else {
+        query("UPDATE schedule_result SET state='running',started=?,reservation=NULL,reservation_expires=NULL WHERE run_id=? AND host=?")
+          .run(now,job.id,runner.host);
+      }
+      return {job,...inventoryFields};
+    });
+  }
+
+  function confirmReservation(runner, now, claim) {
+    const id=text(claim?.id,80), reservation=text(claim?.reservation,64);
+    if (!/^[a-f0-9]{32}$/.test(reservation)) return {accepted:false};
+    const updated=query(`UPDATE schedule_result SET state='running',started=?,reservation_expires=NULL
+      WHERE run_id=? AND host=? AND channel=? AND reservation=? AND state='waiting' AND reservation_expires>?`)
+      .run(now,id,runner.host,runner.channel,reservation,now);
+    if (updated.changes) return {accepted:true};
+    // A reply may be lost after the confirmation commits. The same journaled
+    // reservation can ask again without moving or starting any other job.
+    return {accepted:Boolean(query(`SELECT 1 FROM schedule_result
+      WHERE run_id=? AND host=? AND channel=? AND reservation=? AND state='running'`)
+      .get(id,runner.host,runner.channel,reservation))};
+  }
+
+  function report(runner, body, now) {
+    requireValue(['installed','verified','failed','action','noop','unknown'].includes(body.state), 'Invalid run result.');
+    const run = query(`SELECT q.state,q.channel,r.action,q.report FROM schedule_result q JOIN schedule_run r ON r.id=q.run_id
+      WHERE q.run_id=? AND q.host=?`).get(text(body.id, 80),runner.host);
+    if (!run || run.channel !== runner.channel) throw new InputError('The agent has no such job.',404);
+    const message = text(body.message,6000);
+    requireValue(message, 'Provide result details.');
+    requireValue(body.state !== 'verified' || run.action === 'reboot', 'Only restart jobs can report a verified restart.');
+    const detail = JSON.stringify({message, installed:text(body.installed,16000), reboot:body.reboot === true});
+    const alreadySaved = run.state === body.state && run.report === detail;
+    requireValue(alreadySaved || ['running','unknown'].includes(run.state), 'The job has already finished.');
+    transaction(() => {
+      if (!alreadySaved) query('UPDATE schedule_result SET state=?,finished=?,report=? WHERE run_id=? AND host=?')
+        .run(body.state,now,detail,body.id,runner.host);
+      query('UPDATE schedule_runner SET last_seen=? WHERE host=? AND channel=?').run(now,runner.host,runner.channel);
+    });
+    return { ok:true };
+  }
+
+  const listRunners = () => query(registeredRunners).all();
+
+  function list() {
+    const data = workspace();
+    const excluded = new Set(query('SELECT host FROM host_removal').all().map(row=>row.host));
+    const inventory = data.hosts.map(({id,name,site,env,group,os})=>({id,name,site,env,group,os,removing:excluded.has(id)}));
+    const plans = query(`SELECT p.*,
+      EXISTS(SELECT 1 FROM schedule_run r JOIN schedule_result q ON q.run_id=r.id WHERE r.plan_id=p.id AND q.state='waiting') AS waiting,
+      EXISTS(SELECT 1 FROM schedule_run r JOIN schedule_result q ON q.run_id=r.id WHERE r.plan_id=p.id AND q.state='running') AS running
+      FROM schedule_plan p WHERE p.deleted=0 ORDER BY p.rowid DESC LIMIT 300`).all().map(row=>({
+      ...row,
+      status:row.cancelled ? 'cancelled' : row.next_due !== null ? 'active' : row.running ? 'running' : row.waiting ? 'waiting' : 'finished',
+      packages:JSON.parse(row.packages), targetCount:JSON.parse(row.targets).length, targets:undefined
+    }));
+    const runners = listRunners();
+    const runs = query(`SELECT r.id,r.plan_id,r.due,r.deadline,r.name,r.action,(SELECT count(*) FROM schedule_result WHERE run_id=r.id) AS total,
+      (SELECT count(*) FROM schedule_result WHERE run_id=r.id AND state='waiting') AS waiting,
+      (SELECT count(*) FROM schedule_result WHERE run_id=r.id AND state='running') AS running,
+      (SELECT count(*) FROM schedule_result WHERE run_id=r.id AND state IN ('installed','verified','noop','scanned')) AS done,
+      (SELECT count(*) FROM schedule_result WHERE run_id=r.id AND state IN ('failed','action','unknown','missed')) AS issues
+      ,(SELECT count(*) FROM schedule_result WHERE run_id=r.id AND state='cancelled') AS cancelled
+      FROM schedule_run r ORDER BY r.due DESC,r.rowid DESC LIMIT 80`).all();
+    return { inventory, plans, runners, runs, serverTime:clock(), contactThresholdHours:contactThreshold(data) };
+  }
+
+  function enrollmentEntry(auth, fingerprint, now) {
+    const code = /^Bearer enroll-([a-f0-9]{64})$/.exec(auth ?? '')?.[1];
+    if (!enterprise || !code || !fingerprint) return undefined;
+    return query('SELECT * FROM agent_enrollment WHERE token_hash=? AND fingerprint=? AND expires>?')
+      .get(digest(code),fingerprint,now);
+  }
+
+  function downloadHost(auth, fingerprint, channel) {
+    const token = /^Bearer ([a-f0-9]{64})$/.exec(auth ?? '')?.[1];
+    const entry = enterprise ? enrollmentEntry(auth,fingerprint,clock()) : token && query(
+      `SELECT host,channel FROM schedule_runner r WHERE token_hash=? AND NOT EXISTS
+        (SELECT 1 FROM agent_identity i WHERE i.host=r.host AND i.channel=r.channel)`).get(digest(token));
+    const host = entry?.channel===channel && hosts().find(h=>h.id===entry.host &&
+      (h.os==='Linux' ? channel==='linux' : windows.includes(channel)));
+    if (!host || removing(host.id)) throw new InputError('Invalid credentials for the registered host and channel.',401);
+    return host;
+  }
+
+  function enroll(auth, fingerprint, now, channel) {
+    return transaction(()=>{
+      const entry=enrollmentEntry(auth,fingerprint,now);
+      if (!entry || entry.channel!==channel || !hosts().some(h=>h.id===entry.host && (h.os==='Linux'?entry.channel==='linux':windows.includes(entry.channel))))
+        throw new InputError('Enrollment code expired, was already used, or belongs to a different device.',401);
+      const token=randomBytes(32).toString('hex');
+      query('DELETE FROM agent_enrollment WHERE host=? AND channel=?').run(entry.host,entry.channel);
+      query(`INSERT INTO agent_identity(host,channel,fingerprint) VALUES(?,?,?)
+        ON CONFLICT(host,channel) DO UPDATE SET fingerprint=excluded.fingerprint`).run(entry.host,entry.channel,fingerprint);
+      query(`INSERT INTO schedule_runner(host,channel,token_hash,last_seen) VALUES(?,?,?,NULL)
+        ON CONFLICT(host,channel) DO UPDATE SET token_hash=excluded.token_hash,last_seen=NULL,agent_version=NULL,update_requested=NULL`).run(entry.host,entry.channel,digest(token));
+      query('DELETE FROM runner_inventory WHERE host=? AND channel=?').run(entry.host,entry.channel);
+      return {token,host:entry.host,channel:entry.channel};
+    });
+  }
+
+  function newerRelease(installed) {
+    const valid = value=>typeof value==='string' && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(value);
+    if (!valid(installed) || !valid(agentRelease)) return false;
+    const versions = [agentRelease,installed].map(value=>value.split('.').map(Number));
+    const difference = versions[0].map((part,index)=>part-versions[1][index]).find(value=>value!==0);
+    return difference>0;
+  }
+
+  function api(path, method, body, auth, parameters, fingerprint = '', secure = false) {
+    const now = clock();
+    if (path === '/api/runner/enroll' && method === 'POST') return enroll(auth,fingerprint,now,body.channel);
+    if (path === '/api/runner/poll' || path === '/api/runner/report') {
+      const token = /^Bearer ([a-f0-9]{64})$/.exec(auth ?? '')?.[1];
+      const runner = token && query('SELECT host,channel,update_requested FROM schedule_runner WHERE token_hash=?').get(digest(token));
+      const identity=runner && query('SELECT fingerprint FROM agent_identity WHERE host=? AND channel=?').get(runner.host,runner.channel);
+      if (!runner || (!enterprise && identity) || (enterprise && (!fingerprint || identity?.fingerprint!==fingerprint ||
+          !hosts().some(h=>h.id===runner.host&&(h.os==='Linux'?runner.channel==='linux':windows.includes(runner.channel)))))) {
+        throw new InputError('Invalid agent credentials.',401);
+      }
+      if (method !== 'POST') throw new InputError('Method not allowed.',405);
+      if (path.endsWith('/poll') && body.trivy!==undefined) {
+        requireValue(runner.channel==='linux' && hosts().some(host=>host.id===runner.host && host.os==='Linux'),
+          'Trivy requires a registered Linux agent.');
+        requireValue(!removing(runner.host),'The host is being removed.');
+        if (body.trivy?.action==='claim') return transaction(()=>{
+          if (blocking(runner.host)) return {id:null};
+          const job=centralTrivy && nextJob(runner.host,'trivy',now);
+          const claim=trivy.claim(runner.host,now,Boolean(job));
+          if (claim.id && job) {
+            query("UPDATE schedule_result SET state='running',started=?,reservation=? WHERE run_id=? AND host=?")
+              .run(now,claim.id,job.run_id,runner.host);
+          }
+          return claim;
+        });
+        if (centralTrivy && body.trivy?.action==='evidence') return transaction(()=>trivy.acceptEvidence(runner.host,body.trivy,now));
+        if (!centralTrivy && body.trivy?.action==='report') return transaction(()=>trivy.save(runner.host,body.trivy,now));
+        throw new InputError('Invalid Trivy scan operation.');
+      }
+      if (path.endsWith('/poll') && typeof body.agentVersion==='string' && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(body.agentVersion)) {
+        const outdated = newerRelease(body.agentVersion);
+        query(`UPDATE schedule_runner SET agent_version=?,last_seen=?,
+          update_requested=CASE WHEN ? THEN update_requested ELSE NULL END WHERE host=? AND channel=?`)
+          .run(body.agentVersion,now,Number(outdated),runner.host,runner.channel);
+        if (body.checkAgentUpdate===true) {
+          const host = hosts().find(item=>item.id===runner.host);
+          const validChannel = host && (host.os==='Linux' ? runner.channel==='linux' : host.os==='Windows' && windows.includes(runner.channel));
+          const offered = secure && validChannel && outdated && (autoUpdate || runner.update_requested!=null) &&
+            !removing(runner.host) && !blocking(runner.host);
+          return {update:offered ? runtimeBundle(runner.channel,agentRelease) : null};
+        }
+      }
+      if (body.checkAgentUpdate===true) throw new InputError('Invalid agent version.');
+      if (path.endsWith('/report')) return report(runner,body,now);
+      const reply = poll(runner,now,body);
+      const scanCapability = centralTrivy ? body.trivyEvidence : body.trivyAvailable;
+      if (runner.channel==='linux' && typeof scanCapability==='boolean' && !reply.removal && !body.claim) {
+        trivy.contact(runner.host,scanCapability,now);
+        if (!reply.job && !reply.inventoryDue && !blocking(runner.host) && (trivy.ready(runner.host,now) || centralTrivy && scanCapability && nextJob(runner.host,'trivy',now))) {
+          reply.trivyDue=true;
+          if (centralTrivy) reply.trivyMode='central';
+        }
+      }
+      if (secure && !reply.job && !reply.removal && !body.claim && newerRelease(body.agentVersion)
+          && (autoUpdate || runner.update_requested!=null) && !blocking(runner.host) && !removing(runner.host)) reply.agentUpdateAvailable=true;
+      return reply;
+    }
+    if (path === '/api/schedule/host-removal' && method === 'POST') {
+      if (body.action==='force-removal') return forceRemoval(body,now);
+      if (body.action==='confirm-local-removal') return confirmLocalRemoval(body,now);
+      return requestRemoval(body,now);
+    }
+    if (path === '/api/schedule/host-removal' && method === 'GET') return {removals:removalList()};
+    if (path === '/api/schedule/reboot-required' && method === 'GET') return {hostIds:rebootRequiredHosts()};
+    if (path === '/api/schedule/rollout' && method === 'GET') return rolloutStatuses(now);
+    if (path === '/api/schedule/patches' && method === 'GET') return patches.list(parameters);
+    if (path === '/api/schedule/patches/hosts' && method === 'GET') return {hosts:patches.targets(parameters)};
+    if (path === '/api/schedule/patches' && method === 'POST') return planPatch(body,now);
+    if (path === '/api/schedule/vulnerabilities') {
+      const runners = new Map(listRunners().filter(runner=>runner.channel==='linux').map(runner=>[runner.host,runner.last_seen]));
+      const excluded = new Set(query('SELECT host FROM host_removal').all().map(row=>row.host));
+      const all = trivy.list(hosts(),runners,excluded,now);
+      if (method==='GET') {
+        const id=parameters.get('host');
+        if (id && !all.some(host=>host.id===id)) throw new InputError('Linux host not found.',404);
+        return {hosts:all, report:id ? trivy.detail(id) : null, serverTime:now};
+      }
+      if (method==='POST') {
+        const host=all.find(item=>item.id===body.host);
+        requireValue(host?.available,'This host needs a registered Linux agent that supports this Trivy scan mode.');
+        return trivy.configure(host.id,body,now);
+      }
+    }
+    if (path === '/api/schedule/overview' && method === 'GET') return inventory.dashboard();
+    if (path === '/api/schedule/inventory/rescan' && method === 'POST') {
+      requireValue(typeof body.host==='string' && patchChannels.includes(body.channel), 'Select a host and agent channel.');
+      requireValue(!removing(body.host) && hosts().some(host=>host.id===body.host), 'This host is unavailable.');
+      const changed = query(`UPDATE runner_inventory SET scan_requested=COALESCE(scan_requested,?)
+        WHERE host=? AND channel=? AND EXISTS(SELECT 1 FROM (${registeredRunners}) r
+          WHERE r.host=runner_inventory.host AND r.channel=runner_inventory.channel)`).run(now,body.host,body.channel);
+      requireValue(changed.changes, 'A registered agent with a previous scan is required.');
+      return {queued:true};
+    }
+    if (path === '/api/schedule/inventory' && method === 'GET') {
+      const key = parameters.get('host');
+      if (!key) return inventory.list();
+      const entry = inventory.detail(key);
+      if (!entry) throw new InputError('Host not found.',404);
+      return entry;
+    }
+    if (path === '/api/schedule/agents' && method === 'GET') {
+      const runners = listRunners();
+      const registrations = new Map(runners.filter(runner=>runner.channel==='linux').map(runner=>[runner.host,runner.last_seen]));
+      const excluded = new Set(query('SELECT host FROM host_removal').all().map(row=>row.host));
+      const scanners = new Map(trivy.list(hosts(),registrations,excluded,now).map(row=>[row.id,row]));
+      return {agentsAutoUpdate:autoUpdate,runners:runners.map(row=>{
+        const scan=row.channel==='linux' ? scanners.get(row.host) : null;
+        return {...row,update_available:newerRelease(row.agent_version),
+          ...(scan ? {trivyAvailable:scan.available, trivySeen:scan.lastSeen} : {})};
+      })};
+    }
+    if (path === '/api/schedule/agent-update' && method === 'POST') {
+      if (body.all===true) return transaction(()=>{
+        const eligibleHosts=new Map(hosts().map(host=>[host.id,host.os]));
+        const removals=new Set(query('SELECT host FROM host_removal').all().map(row=>row.host));
+        const queue=query('UPDATE schedule_runner SET update_requested=? WHERE host=? AND channel=? AND update_requested IS NULL');
+        let queued=0;
+        for (const runner of listRunners()) {
+          const os=eligibleHosts.get(runner.host);
+          const valid=os==='Linux' ? runner.channel==='linux' : os==='Windows' && windows.includes(runner.channel);
+          if (valid && !removals.has(runner.host) && newerRelease(runner.agent_version)) {
+            queued+=Number(queue.run(now,runner.host,runner.channel).changes);
+          }
+        }
+        return {queued};
+      });
+      const row = listRunners().find(item=>item.host===body.host && item.channel===body.channel);
+      requireValue(row && !removing(row.host) && newerRelease(row.agent_version), 'This agent has no reported older runtime available for update.');
+      query('UPDATE schedule_runner SET update_requested=? WHERE host=? AND channel=?').run(now,row.host,row.channel);
+      return {queued:true};
+    }
+    if (path === '/api/schedule' && method === 'GET') { tick(now); return list(); }
+    if (path === '/api/schedule/plans' && method === 'POST') return addPlan(body,now);
+    if (path === '/api/schedule/plan' && method === 'GET') {
+      tick(now);
+      const plan = existingPlan(parameters.get('id'));
+      return {...plan, packages:JSON.parse(plan.packages), targets:JSON.parse(plan.targets), nextWall:plan.next_due === null ? '' : wallTime(plan.next_due)};
+    }
+    if (path === '/api/schedule/edit' && method === 'POST') return editPlan(body,now);
+    if (path === '/api/schedule/cancel' && method === 'POST') return endPlan(body,now,false);
+    if (path === '/api/schedule/delete' && method === 'POST') return endPlan(body,now,true);
+    if (path === '/api/schedule/release' && method === 'POST') {
+      requireValue(body.confirmed === true && ['running','unknown'].includes(body.state),
+        'Confirm that no maintenance is running or pending a restart on the host.');
+      const changed = query(`UPDATE schedule_result SET state='action',finished=?,
+        report=json_set(COALESCE(report,'{}'),'$.operatorNote',?),reservation=NULL,reservation_expires=NULL
+        WHERE run_id=? AND host=? AND state=?`)
+        .run(now,'The operator released the host after manual verification.',
+          text(body.id,80),text(body.host,80),body.state).changes;
+      if (!changed) throw new InputError('The host status changed. Refresh the run results before releasing it.',409);
+      return {ok:true};
+    }
+    if (path === '/api/schedule/targets' && method === 'GET') {
+      const row = existingPlan(parameters.get('id'));
+      return {name:row.name, targets:JSON.parse(row.targets)};
+    }
+    if (path === '/api/schedule/result' && method === 'GET') {
+      const requestedPage = Math.max(0,Number.parseInt(parameters.get('page'),10) || 0);
+      const key = text(parameters.get('id'),80);
+      const group = parameters.get('state') || 'all';
+      const states = {
+        all:'1', issues:"q.state IN ('failed','action','unknown','missed')",
+        waiting:"q.state='waiting'", running:"q.state='running'",
+        successful:"q.state IN ('installed','verified','noop','scanned')", cancelled:"q.state='cancelled'"
+      };
+      requireValue(Object.hasOwn(states,group),'Select a valid result filter.');
+      const search = text(parameters.get('q'),200);
+      const where = `q.run_id=? AND ${states[group]} AND instr(lower(q.hostname),lower(?))>0`;
+      const total = query('SELECT count(*) AS total FROM schedule_result q WHERE '+where).get(key,search).total;
+      const page = Math.min(requestedPage,Math.max(0,Math.ceil(total/50)-1));
+      const run=query('SELECT name FROM schedule_run WHERE id=?').get(key);
+      const rows = query(`SELECT q.run_id,q.host,q.hostname,q.channel,q.state,q.started,q.finished,q.report,b.run_id AS blocking_id,
+          blocked.name AS blocking_name,b.state AS blocking_state
+        FROM schedule_result q
+        LEFT JOIN schedule_result b ON b.host=q.host AND q.state='waiting' AND b.run_id=(
+          SELECT active.run_id FROM schedule_result active
+          WHERE active.host=q.host AND active.state IN ('running','unknown')
+          ORDER BY active.started,active.run_id LIMIT 1
+        )
+        LEFT JOIN schedule_run blocked ON blocked.id=b.run_id
+        WHERE ${where} ORDER BY q.hostname,q.host LIMIT 50 OFFSET ?`).all(key,search,page*50)
+        .map(row=>({...row,report:row.report?JSON.parse(row.report):null}));
+      return {total,page,name:run?.name,rows};
+    }
+    if (path === '/api/schedule/runner' && method === 'POST') {
+      const host = hosts().find(h=>h.id===body.host);
+      requireValue(host && (host.os==='Linux' ? body.channel==='linux' : windows.includes(body.channel)), 'Select an agent channel that matches the host operating system.');
+      requireValue(!removing(host.id), 'Keep this agent credential active until removal finishes.');
+      if (body.revoke === true) {
+        transaction(()=>{
+          for (const table of ['schedule_runner','agent_identity','agent_enrollment']) {
+            query('DELETE FROM '+table+' WHERE host=? AND channel=?').run(host.id,body.channel);
+          }
+        });
+        return {ok:true};
+      }
+      const token = randomBytes(32).toString('hex');
+      if (enterprise) {
+        const fingerprint=typeof body.fingerprint==='string'?body.fingerprint.replace(/[:\s]/g,'').toLowerCase():'';
+        requireValue(/^[a-f0-9]{64}$/.test(fingerprint),'Enter the device certificate SHA-256 fingerprint.');
+        const reused=query(`SELECT 1 FROM agent_identity WHERE fingerprint=? AND host<>?
+          UNION ALL SELECT 1 FROM agent_enrollment WHERE fingerprint=? AND host<>? AND expires>? LIMIT 1`)
+          .get(fingerprint,host.id,fingerprint,host.id,now);
+        requireValue(!reused,'This certificate is already assigned to another host.');
+        const expires=now+15*minute;
+        query(`INSERT INTO agent_enrollment (host,channel,token_hash,fingerprint,expires) VALUES (?,?,?,?,?)
+          ON CONFLICT(host,channel) DO UPDATE SET token_hash=excluded.token_hash,fingerprint=excluded.fingerprint,expires=excluded.expires`)
+          .run(host.id,body.channel,digest(token),fingerprint,expires);
+        return {token:'enroll-'+token,expires};
+      }
+      transaction(()=>{
+        query('DELETE FROM agent_identity WHERE host=? AND channel=?').run(host.id,body.channel);
+        query(`INSERT INTO schedule_runner (host,channel,token_hash) VALUES (?,?,?)
+          ON CONFLICT(host,channel) DO UPDATE SET token_hash=excluded.token_hash,last_seen=NULL,agent_version=NULL,update_requested=NULL`).run(host.id,body.channel,digest(token));
+      });
+      return {token};
+    }
+    throw new InputError('Page not found.',404);
+  }
+  return { api, tick, downloadHost, nextTrivy:()=>trivy.nextInput(clock()),
+    saveTrivy:(host,id,report)=>transaction(()=>{
+      const now=clock();
+      const saved=trivy.save(host,{id,report},now);
+      const state=report.status==='completed' && report.total===report.findings.length?'scanned':
+        report.status==='partial' || report.status==='completed'?'action':'failed';
+      query(`UPDATE schedule_result SET state=?,finished=?,reservation=NULL,report=?
+        WHERE host=? AND channel='trivy' AND state='running' AND reservation=?`)
+        .run(state,now,JSON.stringify({message:['Trivy '+report.status,
+          ['scanned','action'].includes(state)?report.total+' reported findings':'',report.reason].filter(Boolean).join(' · ')}),host,id);
+      return saved;
+    }), reportInventory:channel=>inventory.dashboard({report:true,channel}) };
+}
