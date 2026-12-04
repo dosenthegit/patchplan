@@ -173,6 +173,8 @@ To also publish to **Docker Hub**, create the destination repository and add the
 | `DOCKERHUB_USERNAME` | Repository variable | Docker Hub login name |
 | `DOCKERHUB_TOKEN` | Repository secret | Token allowed to push to the destination |
 
+After a successful Docker Hub image push, the workflow also updates the Docker Hub repository overview from [`README.dockerhub.md`](README.dockerhub.md). This shorter, container-focused guide is kept separate from the full project README.
+
 Pick the intended registry visibility before publishing. Open **Actions → Patchplan container → Run workflow** on the default branch to verify the first publication. A successful publish makes the image available in the registry. Run the deployment command on the Docker host to apply it.
 
 In **Scheduling**, the target summary identifies missing registrations, channels awaiting first contact and stale contacts using the workspace contact threshold. Under **Run history → View host results**, filter by hostname and outcome across the entire run. Manual release preserves the original agent report alongside the operator note.

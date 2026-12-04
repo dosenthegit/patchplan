@@ -110,6 +110,7 @@ jobs:
           docker exec -i "$runner" node --input-type=module < scripts/container-smoke.mjs
 
       - name: Publish tested image
+        id: publish
         if: inputs.publish
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -150,3 +151,14 @@ jobs:
             printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
             publish_image "docker.io/$DOCKERHUB_IMAGE"
           fi
+          echo 'published=true' >> "$GITHUB_OUTPUT"
+
+      - name: Sync Docker Hub overview
+        if: inputs.publish && vars.DOCKERHUB_IMAGE != '' && steps.publish.outputs.published == 'true'
+        uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5.0.0
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ${{ vars.DOCKERHUB_IMAGE }}
+          short-description: Self-hosted Linux and Windows patch management with schedules, reboots, reports and Trivy scans.
+          readme-filepath: README.dockerhub.md
