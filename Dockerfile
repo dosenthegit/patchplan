@@ -1,0 +1,31 @@
+FROM node:24-bookworm-slim AS build
+WORKDIR /app
+COPY package*.json ./
+COPY public/ public/
+COPY worker/ worker/
+COPY scripts/build.mjs scripts/build.mjs
+RUN node scripts/build.mjs
+
+FROM ghcr.io/aquasecurity/trivy:0.76.2 AS trivy
+
+FROM node:24-bookworm-slim
+WORKDIR /app
+ENV NODE_ENV=production
+COPY --from=trivy /usr/local/bin/trivy /usr/local/bin/trivy
+COPY LICENSE /app/LICENSE
+COPY licenses/trivy/ /app/licenses/trivy/
+COPY --from=trivy /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/patchplan-trivy-ca.pem
+ENV SSL_CERT_FILE=/etc/ssl/certs/patchplan-trivy-ca.pem
+COPY package*.json ./
+COPY --from=build /app/dist/server/index.js dist/server/index.js
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+COPY server.mjs schedule.mjs vulnerabilities.mjs trivy-central.mjs inventory.mjs patch-management.mjs reports.mjs report-pdf.mjs demo.mjs security.mjs agent-download.mjs home-login.mjs ./
+COPY agents/ agents/
+COPY --from=build /app/public/model.js public/model.js
+COPY drizzle/*.sql drizzle/
+RUN install -d -o node -g node -m 0750 /data && install -o node -g node -m 0640 /dev/null /data/.keep
+USER node
+EXPOSE 3000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["node", "-e", "fetch('http://127.0.0.1:3000/healthz',{signal:AbortSignal.timeout(3000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+CMD ["node", "server.mjs"]
