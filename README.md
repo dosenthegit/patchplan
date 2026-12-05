@@ -2,6 +2,14 @@
 
 Patchplan manages Linux and Windows patch inventory, maintenance schedules, restarts and compliance reports. It runs in Docker and stores its workspace in SQLite.
 
+## Screenshots
+
+Patchplan in dark mode with built-in demo data.
+
+![Overview with host counts, patch status and operating system distribution](docs/images/patchplan-overview.png)
+
+![Patch management with reported Linux and Windows updates](docs/images/patchplan-patch-management.png)
+
 ## Deploy
 
 ### Required time zone for new installations and upgrades
