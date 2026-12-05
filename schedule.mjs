@@ -186,12 +186,13 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
       if (unresolved.length) return status('Action required','A maintenance job needs attention.');
       if (!agents.some(row=>row.channel===required)) return status('Action required','The required operating system agent is missing.');
       if (agents.some(row=>row.last_seen && now-row.last_seen>timeout)) return status('Action required','An agent has stopped reporting.');
-      if (agents.some(row=>!row.last_seen)) return status('Started','Waiting for first contact from a registered agent.');
+      if (!agents.some(row=>row.last_seen)) return status('Started','Waiting for the first agent contact.');
       if (scan.scanFailed) return status('Action required','A patch inventory scan could not be completed.');
       if (scan.status==='pending') return status('Action required','Patch updates are available.');
       if (scan.complete && agents.every(row=>row.last_seen)) {
         return status('Verified','Agent contact and patch inventory are current.',scan.received);
       }
+      if (agents.some(row=>!row.last_seen)) return status('Installed','Waiting for first contact from a registered agent.');
       return status('Installed','Waiting for a complete and current patch inventory.');
     });
     return {statuses,rebootRequired:[...restarts]};
