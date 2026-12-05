@@ -55,6 +55,19 @@ Open `http://localhost:8087` and sign in. To read the password from a mounted fi
 
 For LAN or VPN use, place an HTTPS reverse proxy in front of the service and set `PATCHPLAN_ORIGIN` to the browser's exact HTTPS origin. Preserve the external Host header and keep the backend private. For Synology Container Manager, use the same Compose project settings and preserve its data volume. Use `PATCHPLAN_HOME_ALLOW_HTTP=true` only for an intentional plaintext console test on an isolated LAN. Agent-side HTTP test options are separate.
 
+#### Home mode behind an HTTPS reverse proxy
+
+| Use | Required settings |
+| --- | --- |
+| Open and sign in to the web console | Set `PATCHPLAN_ORIGIN` to the exact external HTTPS origin. Preserve the external `Host` header and keep the backend private. |
+| Poll and report from an already installed agent | Configure the agent with the correct server origin and its own credential. Ordinary polling and reporting do not require `PATCHPLAN_AGENT_TRUSTED_PROXIES`. |
+| Download agent files from Patchplan | Set `PATCHPLAN_AGENT_TRUSTED_PROXIES` and forward the HTTPS protocol and client address as described below. |
+
+These rules are the same for Synology and other reverse proxies. Set `PATCHPLAN_AGENT_TRUSTED_PROXIES` to the IP of the immediate peer as seen by the Patchplan container. Depending on the Docker network, this can be the proxy container IP or a Docker bridge gateway. For multiple trusted peers, use a comma-separated list of individual IP addresses.
+
+The proxy must set `X-Forwarded-Proto` to `https` and put the actual agent IP at the end of `X-Forwarded-For`. If a download is denied, check the container log for `Patchplan agent download denied`. The `proxyPeer` field identifies the direct peer and `clientIp` identifies the forwarded agent address when available.
+
+
 ## Workspace
 
 | View | Use |
@@ -74,7 +87,7 @@ CSV imports require `hostname,os,site,environment,group`. The sidebar's **Show s
 
 In **Host inventory**, add the host first. In **Agent status → Manage token**, select the host and channel. Use the bootstrap and command shown in the credential dialog to install over HTTPS. Patchplan prompts for the token or enrollment code. Enterprise installation also needs the matching device certificate. Set `PATCHPLAN_AGENT_ORIGIN` when the agent uses a separate HTTPS origin from the console.
 
-In Home mode, use a hostname or FQDN that resolves inside the Patchplan container to the actual client IP, or use that IP as the host's address. Set `PATCHPLAN_AGENT_TRUSTED_PROXIES` to the IP of the immediate proxy as seen by Patchplan. On the HTTPS virtual host, the proxy must set `X-Forwarded-Proto` to `https` and supply the actual client IP as the final entry in `X-Forwarded-For`. Get the Linux bootstrap command from the signed-in dialog. Its link lasts up to 15 minutes and is restricted to that bootstrap. If curl or wget reports HTTP 401, use **Refresh Linux command** in the signed-in console, then copy the entire command including the download ticket. Downloading the agent files still requires the agent credential and a matching source IP.
+For Home agent downloads, follow the [reverse proxy settings](#home-mode-behind-an-https-reverse-proxy) above. Register the host with its actual client IP or with a hostname or FQDN that resolves to that IP inside the Patchplan container. Get the Linux bootstrap command from the signed-in dialog. Its link lasts up to 15 minutes and is restricted to that bootstrap. If curl or wget reports HTTP 401, use **Refresh Linux command** in the signed-in console, then copy the entire command including the download ticket. Downloading the agent files still requires the agent credential and a matching source IP.
 
 | Channel | Requirements and execution |
 | --- | --- |
