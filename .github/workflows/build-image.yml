@@ -72,13 +72,16 @@ jobs:
             npm_container update --package-lock-only --ignore-scripts --no-audit --no-fund
           fi
           npm_container audit --omit=dev --audit-level=high
-          docker run --rm --network none -v "$GITHUB_WORKSPACE:/src:ro" -w /src "$base_image" \
+          docker run --rm --network none -e PATCHPLAN_TIMEZONE=Europe/Stockholm -v "$GITHUB_WORKSPACE:/src:ro" -w /src "$base_image" \
             node --test scripts/schedule-claim.test.mjs
           sha256sum package-lock.json
 
       - name: Build and verify the image
         run: |
           set -euo pipefail
+          notice='New installations and upgrades require PATCHPLAN_TIMEZONE at container runtime. Set Europe/Stockholm to preserve schedules from versions that used Stockholm time.'
+          printf '::notice title=Required deployment setting::%s\n' "$notice"
+          printf '%s\n' "$notice" >> "$GITHUB_STEP_SUMMARY"
           docker build --pull --no-cache \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
@@ -91,7 +94,7 @@ jobs:
             --security-opt no-new-privileges \
             --tmpfs /data:rw,nosuid,nodev,uid=1000,gid=1000,mode=0750 \
             --tmpfs /tmp:rw,noexec,nosuid,nodev,size=32m \
-            -e PATCHPLAN_SECURITY_MODE=home -e PATCHPLAN_HOME_PASSWORD patchplan:ci
+            -e PATCHPLAN_TIMEZONE=Etc/UTC -e PATCHPLAN_SECURITY_MODE=home -e PATCHPLAN_HOME_PASSWORD patchplan:ci
           ready=false
           for _ in {1..30}; do
             if docker exec "$runner" node -e "fetch('http://127.0.0.1:3000/healthz',{signal:AbortSignal.timeout(2000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; then
@@ -151,6 +154,7 @@ jobs:
             printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
             publish_image "docker.io/$DOCKERHUB_IMAGE"
           fi
+
           echo 'published=true' >> "$GITHUB_OUTPUT"
 
       - name: Sync Docker Hub overview
@@ -160,6 +164,5 @@ jobs:
           username: ${{ vars.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
           repository: ${{ vars.DOCKERHUB_IMAGE }}
-          short-description: Self-hosted Linux and Windows patch management with schedules, reboots, reports and Trivy scans.
           readme-filepath: README.md
           enable-url-completion: true

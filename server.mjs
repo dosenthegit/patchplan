@@ -1,3 +1,4 @@
+import { timeZone } from './timezone.mjs';
 import { scanPackageEvidence } from './trivy-central.mjs';
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -184,6 +185,10 @@ const server = createServer({ headersTimeout:15_000, requestTimeout:45_000, maxH
         });
       }
       access.authorize(principal,req.method,url.pathname);
+    }
+    if (url.pathname==='/workspace-timezone.js' && req.method==='GET') {
+      return res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8','Cache-Control':'no-store',
+        'X-Content-Type-Options':'nosniff'}).end('export const timeZone = '+JSON.stringify(timeZone)+';');
     }
     if (url.pathname==='/api/security' && req.method==='GET') return respond(res,{version,mode:access.mode,
       enterprise:access.enterprise,role:principal.role,agentOrigin:agentOrigin || (access.enterprise ? null : origin),

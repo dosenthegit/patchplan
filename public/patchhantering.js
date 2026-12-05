@@ -1,3 +1,4 @@
+import { timeZone } from '/workspace-timezone.js';
 import { canRefreshInBackground } from './auto-refresh.js';
 import { id, isDemoMode } from './model.js';
 
@@ -5,7 +6,7 @@ const e = value => String(value ?? '').replace(/[&<>"']/g,char=>({'&':'&amp;','<
 const demo = isDemoMode();
 const channels = {linux:'Linux','windows-update':'Windows Update',winget:'WinGet'};
 const fields = [['os','Operating system'],['host','Host'],['group','Host group'],['site','Site'],['env','Environment'],['channel','Agent channel']];
-const format = new Intl.DateTimeFormat('en-GB',{dateStyle:'short',timeStyle:'short',timeZone:'Europe/Stockholm'});
+const format = new Intl.DateTimeFormat('en-GB',{dateStyle:'short',timeStyle:'short',timeZone});
 const display = value => e(value || '—');
 const options = rows => rows.map(([value,label])=>'<option value="'+e(value)+'">'+e(label)+'</option>').join('');
 const button = (label, action, attrs = '') => '<button class="button" type="button" data-patch-action="'+action+'" '+attrs+'>'+e(label)+'</button>';
@@ -24,6 +25,7 @@ const initial = new URLSearchParams(location.search);
 filter.q = initial.get('q') ?? '';
 filter.host = initial.get('target') ?? '';
 filter.channel = initial.get('channel') ?? '';
+let linkedPackage = initial.get('patch');
 const dialog = document.querySelector('#patch-dialog');
 const $ = selector => context.querySelector(selector);
 const $d = selector => dialog.querySelector(selector);
@@ -102,6 +104,13 @@ async function loadPatches(background = false) {
       '<div class="empty">'+(Object.entries(filter).some(([key,value])=>key!=='sort'&&value)?
         'No reported patches or version differences match the filters.':'Host reports contain no offered patches or repository version differences.')+'</div>';
     rows.inert=false;
+    if (!background && linkedPackage) {
+      const index = active.findIndex(patch=>patch.package===linkedPackage && patch.channel===filter.channel);
+      linkedPackage=null;
+      if (index>=0) await openTargets(active[index],rows.querySelector('[data-patch-action="targets"][value="'+index+'"]'));
+      else message.textContent='This package is no longer available for the selected host and channel.';
+    }
+
   } catch(error) {
     if (!background && attempt===readCount && rows.isConnected) { rows.innerHTML=''; message.textContent=error.message; }
   }
@@ -130,7 +139,7 @@ async function openTargets(patch, opener) {
       (lines?table(['Select','Host','Installed','Reported version','Information'],lines):'<div class="empty">No hosts match the filters anymore.</div>')+
       (canSchedule&&!demo?'<div class="form-grid schedule-filters"><label class="field"><span>Start</span><select name="when"><option value="now">Now</option>'+
         '<option value="scheduled">Scheduled time</option></select></label>'+
-        '<label class="field" id="patch-wall" hidden><span>Start time (Stockholm)</span><input type="datetime-local" name="wall" disabled></label>'+
+        '<label class="field" id="patch-wall" hidden><span>Start time ('+timeZone+')</span><input type="datetime-local" name="wall" disabled></label>'+
         '<label class="field"><span>Maximum concurrent hosts</span><input type="number" name="parallel" min="1" max="100" value="10" required></label></div>'+
         '<p class="muted">For immediate starts, the agent picks up the job on its next contact within 60 minutes. Linux and WinGet install the version offered when the job runs.</p>':'')+
       (demo?'<p class="muted">Demo selection is for preview only. Open the live workspace to queue updates.</p>':'')+

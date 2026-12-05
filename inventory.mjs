@@ -72,7 +72,6 @@ export function normalizeInventory(raw) {
 export const inventoryChangingStates = "'installed','verified','action','failed','noop'";
 
 export function inventories(db, listHosts, now, registeredRunners) {
-  const overview = db.prepare('SELECT host,channel,received,update_state,total FROM runner_inventory ORDER BY received DESC');
   const summary = db.prepare(`SELECT i.host,i.channel,i.received,i.update_state,i.total,
     json_extract(i.payload,'$.system.os') AS os, json_extract(i.payload,'$.system.version') AS version,
     r.host IS NOT NULL AND r.last_seen IS NOT NULL AND r.last_seen >= i.received AS active,
@@ -109,7 +108,9 @@ export function inventories(db, listHosts, now, registeredRunners) {
     },
     list() {
       const hosts = listHosts().map(({id,name,os,site,env,group})=>({id,name,os,site,env,group}));
-      return { hosts, snapshots:overview.all(), serverTime:now() };
+      const {details,serverTime} = this.dashboard({rollout:true});
+      const coverage = Object.fromEntries(details.map(row=>[row.id,{status:row.status,issues:row.inventoryIssues}]));
+      return { hosts, coverage, snapshots:summary.all().map(({host,channel,received,update_state,total,active,after_patch})=>({host,channel,received,update_state,total,active,after_patch})), serverTime };
     },
     dashboard({ report = false, rollout = false, channel } = {}) {
       const serverTime = now();
@@ -117,7 +118,7 @@ export function inventories(db, listHosts, now, registeredRunners) {
       const registered = Map.groupBy(registrations.all(), row => row.host);
       const systems = new Map();
       const details = [];
-      const stats = { total:0, pending:0, clear:0, unknown:0, offers:0 };
+      const stats = { total:0, pending:0, clear:0, unknown:0, offers:0, awaitingScan:0 };
       for (const host of listHosts()) {
         if (channel === 'winget' && host.os !== 'Windows') continue;
         const required = host.os === 'Linux' ? 'linux' : 'windows-update';
@@ -136,18 +137,30 @@ export function inventories(db, listHosts, now, registeredRunners) {
 
         const expected = new Set([channel ?? required, ...(registered.get(host.id) ?? []).filter(validChannel).map(row => row.channel)]);
         const fresh = active.filter(row => row.after_patch && serverTime-row.received <= 12*3600000);
-        const offers = fresh.filter(row => ['ok','partial'].includes(row.update_state))
-          .reduce((sum,row) => sum + row.total,0);
+        const offerReports = active.filter(row => ['ok','partial'].includes(row.update_state) &&
+          (!row.after_patch || serverTime-row.received <= 12*3600000));
+        const offers = offerReports.reduce((sum,row) => sum + row.total,0);
+        const awaitingScan = offerReports.some(row => !row.after_patch && row.total > 0);
         const current = [...expected].every(channel => fresh.some(row =>
           row.channel === channel && row.update_state === 'ok'));
         const status = offers ? 'pending' : current ? 'clear' : 'unknown';
         stats.total++;
         stats.offers += offers;
+        if (awaitingScan) stats.awaitingScan++;
         stats[status]++;
         if (report || rollout) details.push({ id:host.id, name:host.name, os:host.os, osName:name, version,
-          site:host.site, env:host.env, group:host.group, status, offers, received:active[0]?.received,
+          site:host.site, env:host.env, group:host.group, status, offers, awaitingScan, received:active[0]?.received,
           complete:current, channels:fresh.filter(row => ['ok','partial'].includes(row.update_state)).map(row=>row.channel),
           ...(rollout ? {
+            inventoryIssues:[...expected].flatMap(channel=>{
+              const row = active.find(scan=>scan.channel===channel);
+              if (!row) return [{channel,reason:'No report'}];
+              if (serverTime-row.received>12*3600000) return [{channel,reason:'Stale report'}];
+              if (!row.after_patch) return [{channel,reason:'New scan required after maintenance'}];
+              return row.update_state==='ok' ? [] : [{channel,reason:({
+                partial:'Partial results', error:'Scan failed', unsupported:'Unsupported'
+              })[row.update_state] ?? 'Incomplete scan'}];
+            }),
             reportedOsVersion:active.find(row=>row.version)?.version ?? '',
             cleanScans:Object.fromEntries(fresh.filter(row=>row.update_state==='ok' && row.total===0).map(row=>[row.channel,row.received])),
             scanFailed:active.some(row=>serverTime-row.received <= 12*3600000 && ['error','unsupported'].includes(row.update_state)),

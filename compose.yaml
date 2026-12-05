@@ -1,7 +1,7 @@
 services:
   workspace:
     build: .
-    image: "${PATCHPLAN_IMAGE:-patchplan:2.0.50-local}"
+    image: "${PATCHPLAN_IMAGE:-patchplan:2.0.61-local}"
     init: true
     ports:
       - "${PATCHPLAN_LISTEN_IP:-${PATCHMON_LISTEN_IP:-127.0.0.1}}:${PATCHPLAN_PORT:-${PATCHMON_PORT:-8087}}:3000"
@@ -11,6 +11,7 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
     environment:
+      PATCHPLAN_TIMEZONE: "${PATCHPLAN_TIMEZONE:?Set PATCHPLAN_TIMEZONE to an IANA time zone}"
       PATCHPLAN_SECURITY_MODE: "${PATCHPLAN_SECURITY_MODE:-enterprise}"
       PATCHPLAN_HOME_ALLOW_HTTP: "${PATCHPLAN_HOME_ALLOW_HTTP:-false}"
       PATCHPLAN_HOME_USERNAME: "${PATCHPLAN_HOME_USERNAME:-admin}"

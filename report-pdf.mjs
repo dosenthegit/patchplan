@@ -1,3 +1,4 @@
+import { timeZone } from './timezone.mjs';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 
 const labels = { pending:'Updates reported', clear:'No updates reported', unknown:'Incomplete inventory' };
@@ -7,7 +8,7 @@ const teal = rgb(.01,.34,.30);
 const slate = rgb(.27,.34,.41);
 const pale = rgb(.93,.96,.96);
 
-const stamp = value => value ? new Intl.DateTimeFormat('en-GB',{ dateStyle:'medium',timeStyle:'short',timeZone:'Europe/Stockholm' }).format(value) : 'Unavailable';
+const stamp = value => value ? new Intl.DateTimeFormat('en-GB',{ dateStyle:'medium',timeStyle:'short',timeZone }).format(value) : 'Unavailable';
 const scopeLabel = { os:'OS',site:'Site',env:'Environment',group:'Host group' };
 const channelLabel = { linux:'Linux packages','windows-update':'Windows Update',winget:'WinGet',reboot:'Restart' };
 const outcomeLabel = {failed:'Failed',action:'Action required',unknown:'Unconfirmed result',missed:'Missed start window'};
@@ -80,7 +81,7 @@ export async function makeReportPdf(definition, inventory, packages, failures, d
   newPage();
   line(definition.name,{font:bold,size:23});
   if (definition.demo) line('Sample data only. This report contains fictional hosts and patch results.',{font:bold,color:teal});
-  line('Generated '+stamp(inventory.serverTime)+' (Europe/Stockholm)',{color:slate});
+  line('Generated '+stamp(inventory.serverTime)+' ('+timeZone+')',{color:slate});
   line(Object.entries(definition.scope).filter(([,v])=>v).map(([k,v])=>scopeLabel[k]+': '+v).join('  |  ') || 'Scope: All hosts');
   if (vulnerability) {
     const {hosts,scans,findings}=vulnerability;

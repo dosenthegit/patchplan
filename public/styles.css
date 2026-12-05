@@ -268,6 +268,7 @@ tr.installed-different:hover td { background:var(--installed-different-hover); }
 .host-delete-control small { white-space:normal; }
 dialog footer { flex-wrap:wrap; align-items:flex-start; }
 dialog footer .host-delete-control { margin-inline-end:auto; }
+.host-footer-actions { display:flex; flex-wrap:wrap; align-items:flex-start; gap:9px; margin-inline-end:auto; }
 .button.danger { color:var(--red); }
 .button.danger:hover:not(:disabled) { background:var(--red-bg); }
 
@@ -277,3 +278,13 @@ dialog footer .host-delete-control { margin-inline-end:auto; }
 
 .agent-channels { display:flex; flex-wrap:wrap; gap:8px 20px; }
 .agent-channel { display:flex; flex-direction:column; align-items:flex-start; gap:4px; min-width:145px; }
+
+.button.reboot-warning {
+  color: var(--amber);
+  background: var(--amber-bg);
+  border-color: var(--amber);
+}
+.button.reboot-warning:hover {
+  border-color: currentColor;
+  box-shadow: inset 0 0 0 1px currentColor;
+}

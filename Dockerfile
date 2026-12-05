@@ -4,7 +4,10 @@ COPY package*.json ./
 COPY public/ public/
 COPY worker/ worker/
 COPY scripts/build.mjs scripts/build.mjs
-RUN node scripts/build.mjs
+RUN printf '%s\n' \
+    'Required for new installations and upgrades: set PATCHPLAN_TIMEZONE at container runtime.' \
+    'Use an IANA time zone. Set Europe/Stockholm to preserve schedules from versions that used Stockholm time.' \
+    && node scripts/build.mjs
 
 FROM ghcr.io/aquasecurity/trivy:0.77.0 AS trivy
 
@@ -19,7 +22,7 @@ ENV SSL_CERT_FILE=/etc/ssl/certs/patchplan-trivy-ca.pem
 COPY package*.json ./
 COPY --from=build /app/dist/server/index.js dist/server/index.js
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
-COPY server.mjs schedule.mjs vulnerabilities.mjs trivy-central.mjs inventory.mjs patch-management.mjs reports.mjs report-pdf.mjs demo.mjs security.mjs agent-download.mjs home-login.mjs ./
+COPY timezone.mjs server.mjs schedule.mjs vulnerabilities.mjs trivy-central.mjs inventory.mjs patch-management.mjs reports.mjs report-pdf.mjs demo.mjs security.mjs agent-download.mjs home-login.mjs ./
 COPY agents/ agents/
 COPY --from=build /app/public/model.js public/model.js
 COPY drizzle/*.sql drizzle/

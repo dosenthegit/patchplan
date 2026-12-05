@@ -4,14 +4,26 @@ Patchplan manages Linux and Windows patch inventory, maintenance schedules, rest
 
 ## Deploy
 
-Use Docker Engine with Docker Compose v2. Copy `.env.example` to a private `.env` next to `compose.yaml` and choose a security mode.
+### Required time zone for new installations and upgrades
+
+**Set `PATCHPLAN_TIMEZONE` before starting or recreating the container. Patchplan fails to start if the setting is missing or invalid.**
+
+With Docker Compose, copy `.env.example` to a private `.env` next to `compose.yaml` for a new installation, or add the variable to your existing `.env` before upgrading. With Docker run or Synology Container Manager, set it in the container environment.
+
+```dotenv
+PATCHPLAN_TIMEZONE=Europe/Stockholm
+```
+
+Choose an IANA time zone such as `America/New_York` or `Etc/UTC` for your workspace. If you are upgrading from a version that used Stockholm time, set `Europe/Stockholm` to preserve the existing scheduling behavior. If you change the time zone, review and resave existing maintenance and report schedules.
+
+Choose a security mode before deployment.
 
 | Mode | Console access | Agent authentication |
 | --- | --- | --- |
 | [Enterprise](deployment/SECURITY.md) | Trusted HTTPS gateway with SSO and workspace roles | Device certificate, one-time enrollment code and per-channel token |
 | [Home](#home-mode) | Local administrator sign-in | Per-host, per-channel token |
 
-Enterprise is the default. Keep the published backend port private. The Compose service runs as a non-root user with a read-only root filesystem and stores its data in the `workspace-data` volume.
+Enterprise is the default. Keep the published backend port private. The Compose service runs as a non-root user with a read-only root filesystem and stores its data in the `workspace-data` volume mounted at `/data`.
 
 ### Deploy a published image
 
@@ -92,7 +104,7 @@ To update an installed Windows agent with its existing registration, use the com
 
 - Check **Last contact** in **Agent status**. On Linux, run `sudo journalctl -u patchplan-agent.service -n 40`. For Windows Update, inspect the task **Patchplan Agent - Windows Update** and `%ProgramFiles%\PatchplanAgent - Windows Update\runner.log`.
 - For Home agent download errors, check the container log for `Patchplan agent download denied`. `proxyPeer` identifies the connecting proxy, and `clientIp` identifies the agent as seen through that proxy. Verify that both correspond to your configured proxy and host record.
-- Maintenance uses the selected start window in `Europe/Stockholm`. After a server interruption, recurring jobs can start within the current open window. Expired windows never start maintenance. If a job's outcome is uncertain, go to **Scheduling → Run history → View host results**. Verify that the host is idle and that no maintenance restart is pending before using **Release after verification**.
+- Maintenance uses the selected start window in the workspace time zone. After a server interruption, recurring jobs can start within the current open window. Expired windows never start maintenance. If a job's outcome is uncertain, go to **Scheduling → Run history → View host results**. Verify that the host is idle and that no maintenance restart is pending before using **Release after verification**.
 - To remove an agent and its host, open the host card and choose **Delete host**. For a disconnected host stuck in removal, an administrator can use **Force removal**. Patchplan revokes its credentials, removes it from schedules and keeps run history. Remaining agent files or tasks may need local cleanup. Wait for any dispatched cleanup to finish before reinstalling.
 
 Live overview, agent status, host status, patch inventory and scheduling refresh in the background every 30 seconds. Refresh pauses in a hidden tab or while editing, using a dialog or reading expanded run details.
@@ -163,7 +175,7 @@ In **Administration → Reports → New report**, select **Vulnerabilities (Linu
 
 ## Scheduled Trivy scans
 
-In **Scheduling → New schedule**, choose **Trivy vulnerability scan** and select Linux hosts or a host group. Set the Stockholm start time, recurrence, start window and concurrency limit. The Linux agent supplies package evidence and Patchplan scans it centrally. Scheduling tracks each host through completion. Open **Vulnerabilities** for findings. Existing per-host scan intervals remain active independently.
+In **Scheduling → New schedule**, choose **Trivy vulnerability scan** and select Linux hosts or a host group. Set the local start time, recurrence, start window and concurrency limit. The Linux agent supplies package evidence and Patchplan scans it centrally. Scheduling tracks each host through completion. Open **Vulnerabilities** for findings. Existing per-host scan intervals remain active independently.
 
 ## License
 

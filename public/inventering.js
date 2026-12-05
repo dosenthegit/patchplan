@@ -1,6 +1,7 @@
+import { timeZone } from '/workspace-timezone.js';
 import { canRefreshInBackground, startAutoRefresh } from './auto-refresh.js';
 import { isDemoMode } from './model.js';
-import { showPatchManagement, refreshPatchRows } from './patchhantering.js';
+import { showPatchManagement, refreshPatchRows } from './patchhantering.js?v=2.0.61';
 
 const $ = selector => document.querySelector(selector);
 const escape = value => String(value ?? '').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
@@ -8,14 +9,16 @@ const params = new URLSearchParams(location.search);
 const demo = isDemoMode();
 const hostsView = params => params.get('view')==='hosts' || params.get('vy')==='hostar';
 let showHosts = hostsView(params);
+const initialStatus = query => ({pending:'Updates available',incomplete:'Incomplete inventory'})[query.get('status')] ?? '';
 const channelName = { linux:'Linux', 'windows-update':'Windows Update', winget:'WinGet' };
 const statusLabel = {ok:'Completed',partial:'Partial results',error:'Inventory scan failed',unsupported:'Unsupported'};
-const date = new Intl.DateTimeFormat('en-GB',{dateStyle:'short',timeStyle:'short',timeZone:'Europe/Stockholm'});
+const date = new Intl.DateTimeFormat('en-GB',{dateStyle:'short',timeStyle:'short',timeZone});
 const sortText = (a,b) => a.localeCompare(b,'en');
 const count = n => new Intl.NumberFormat('en-GB').format(n);
 const fmt = value => value ? date.format(value) : '—';
 const stale = (stamp, state, current) => current - stamp > (state === 'error' ? 3 : 12)*3600000;
-const filter = {query:'',os:'',site:'',env:'',group:'',state:'',page:0};
+const filter = {query:'',os:'',site:'',env:'',group:'',state:initialStatus(params),page:0};
+let installingAll = false;
 let info = null, activeHost = params.get('host') ?? '', loadId = 0, channel = '';
 let repoSelection = null, repoQuery = '', repoPage = 0;
 let installedQuery = '', installedFilter = '', installedPage = 0;
@@ -59,7 +62,7 @@ function renderOverview() {
     options(label,[...new Set(hosts.map(host=>host[key]).filter(Boolean))].sort(sortText),filter[key])+'</select>').join('');
   const toolbar = '<div class="filter-bar schedule-filters"><label class="search"><input type="search" id="inventory-query" aria-label="Search hosts" placeholder="Search hosts…" value="'+escape(filter.query)+'"></label>'+
     '<div class="filter-controls">'+menus+'<select aria-label="Patch status" data-filter="state">'+
-    options('Patch status',['Updates available','No updates available','No report','Stale report','Partial results or errors','Unsupported'],filter.state)+'</select></div></div>';
+    options('Patch status',['Incomplete inventory','Updates available','No updates available','No report','Stale report','Partial results or errors','Unsupported'],filter.state)+'</select>'+'</div></div>';
   $('#inventory-content').innerHTML = panel('Hosts','A summary by host and agent channel. Open a host to view updates, package sources and system details.',toolbar+'<div id="inventory-table"></div>');
   renderHostRows(byHost, serverTime);
 }
@@ -67,8 +70,12 @@ function renderOverview() {
 function renderHostRows(byHost = Map.groupBy(info.snapshots,s=>s.host), serverTime = info.serverTime) {
   const search = filter.query.toLocaleLowerCase('en').trim();
   const matches = info.hosts.filter(host=>{
-    const state = inventoryState(byHost.get(host.id) ?? [],serverTime);
-    return (!filter.state||filter.state===state)&&['os','site','env','group'].every(key=>!filter[key]||filter[key]===host[key])&&
+    const snapshots = byHost.get(host.id) ?? [];
+    const state = inventoryState(snapshots,serverTime);
+    const hasUpdates = snapshots.some(scan=>['ok','partial'].includes(scan.update_state) && scan.total>0 && scan.active!==0 && scan.after_patch!==0 && !stale(scan.received,scan.update_state,serverTime));
+    const matchStatus = filter.state==='Incomplete inventory' ? info.coverage?.[host.id]?.status==='unknown' :
+      filter.state==='Updates available' ? hasUpdates : filter.state===state;
+    return (!filter.state||matchStatus)&&['os','site','env','group'].every(key=>!filter[key]||filter[key]===host[key])&&
       (!search||[host.name,host.site,host.env,host.group].join(' ').toLocaleLowerCase('en').includes(search));
   }).sort((a,b)=>sortText(a.name,b.name));
   const size=25,max=Math.max(1,Math.ceil(matches.length/size));
@@ -78,10 +85,13 @@ function renderHostRows(byHost = Map.groupBy(info.snapshots,s=>s.host), serverTi
     const detail = snaps.map(snap=>escape(channelName[snap.channel])+': '+
       (['ok','partial'].includes(snap.update_state)?count(snap.total)+(snap.update_state==='partial'?' identified':''):escape(statusLabel[snap.update_state]))+
       (stale(snap.received,snap.update_state,serverTime)?' '+tag('Stale report','amber'):'')).join('<br>');
+    const issues = info.coverage?.[host.id]?.issues ?? [];
+    const coverageNotes = issues.map(issue=>'<small>'+escape(channelName[issue.channel] ?? issue.channel)+
+      ' · '+escape(issue.reason)+'</small>').join('');
     return cells([
       '<a class="text-btn" href="/patches?host='+encodeURIComponent(host.id)+'" data-open="'+escape(host.id)+'">'+escape(host.name)+'</a>',
       display(host.os), display(host.site)+'<small>'+escape(host.env)+'</small>',display(host.group),
-      detail||tag('No report','neutral'),fmt(snaps[0]?.received)
+      (detail||tag('No report','neutral'))+coverageNotes,fmt(snaps[0]?.received)
     ]);
   }).join('');
   $('#inventory-table').innerHTML=rows?table(['Host','OS','Site / environment','Host group','Available patches','Last scan'],rows)+pager(filter.page,max,'host-page'):
@@ -116,7 +126,11 @@ function renderDetail() {
   }).join('');
   $('#inventory-content').innerHTML = head+panel(host.name,[host.os,host.site,host.env,host.group].filter(Boolean).join(' · '),
     '<div class="inventory-meta">'+channelControl+'<div><b>Last scan</b><p>'+rowTime(shown)+'</p></div>'+
+    (!demo && info.canRequestScan && info.rebootRequired ?
+      '<a class="button reboot-warning" href="/schedules?reboot='+encodeURIComponent(host.id)+'">Reboot host</a>' : '')+
     (info.canRequestScan ? button(shown.scanRequested?'Scan requested':'Request scan','request-scan',channel,Boolean(shown.scanRequested)) : '')+
+    (!demo && info.canRequestScan && Object.hasOwn(channelName,channel) ?
+      button('Install all updates on this host','install-all',channel,installingAll) : '')+
     '<a class="button" href="/patches?'+new URLSearchParams({target:host.id,channel}).toString().replaceAll('&','&amp;')+'">View reported patches</a>'+
     (shown.updateState==='ok'?tag(count(shown.total)+' updates reported',shown.total?'amber':'green'):status(shown.updateState))+(shown.truncated?tag('Limited report','amber'):'')+
     (stale(shown.received,shown.updateState,serverTime)?tag('Stale report','amber'):'')+'</div>'+
@@ -193,7 +207,16 @@ function renderInstalledRows() {
   const html=rows.slice(installedPage*size,(installedPage+1)*size).map(row=>{
     const key=match(row);
     const {label,tone}=key==='noUpgrade'?noUpgradeOffered:comparisons[key];
-    return cells(['<b>'+display(row.name)+'</b>'+(row.id&&row.id!==row.name&&row.id!==row.installed?'<small>'+display(row.id)+'</small>':''),
+    const ids = [row.id,row.name].filter(Boolean);
+    const offer = (snapshot.updates ?? []).find(update=>ids.includes(update.id) || ids.includes(update.name)) ??
+      (snapshot.updates ?? []).find(update=>update.current===row.installed &&
+        ids.some(id=>id.includes(':') && id.split(':')[0]===update.id));
+    const repo = snapshot.repoPackages?.rows?.find(pkg=>pkg.comparison==='different' && ids.includes(pkg.name));
+    const patch = offer ? (offer.id || offer.name) : repo?.name;
+    const labelHtml = patch ? '<a class="text-btn" href="/patches?'+escape(new URLSearchParams({
+      target:info.host.id,channel,patch,q:patch
+    }).toString())+'">'+display(row.name)+'</a>' : '<b>'+display(row.name)+'</b>';
+    return cells([labelHtml+(row.id&&row.id!==row.name&&row.id!==row.installed?'<small>'+display(row.id)+'</small>':''),
       display(row.installed),display(row.latest),display(row.latestSource),tag(label,tone)],'installed-'+key);
   }).join('');
   section.innerHTML=html?table(['Package / update',snapshot.channel==='windows-update'?'Installed KB':'Installed version',
@@ -294,6 +317,22 @@ function go(host) {
 document.addEventListener('click',event=>{
   const control=event.target.closest('button,a');
   if (!control||control.disabled) return;
+  if (control.dataset.action==='install-all') {
+    const host=info.host, selectedChannel=control.value;
+    if (installingAll || !confirm('Queue all available '+channelName[selectedChannel]+' updates for '+host.name+'?')) return;
+    installingAll=true;
+    control.disabled=true;
+    fetch('/api/schedule/install-all',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({host:host.id,channel:selectedChannel,confirmed:true})}).then(async response=>{
+      if (!response.ok) throw new Error((await response.json()).message || 'Could not queue updates.');
+      location.assign('/schedules');
+    }).catch(error=>{
+      installingAll=false;
+      const button=$('[data-action="install-all"]');
+      if (button) button.disabled=false;
+      $('#inventory-alert').textContent=error.message;
+    });
+  }
   if (control.dataset.action==='request-scan') {
     const host=activeHost, selectedChannel=control.value;
     control.disabled=true;
@@ -337,7 +376,7 @@ document.addEventListener('change',event=>{
   if (input.id==='inventory-channel') { channel=input.value; repoSelection=null; installedQuery=''; installedFilter=''; installedPage=0; renderDetail(); $('#inventory-channel').focus(); }
   if (input.id==='installed-filter') { installedFilter=input.value; installedPage=0; renderInstalledRows(); }
 });
-window.addEventListener('popstate',()=>{const state=new URLSearchParams(location.search);activeHost=state.get('host')??'';showHosts=hostsView(state);repoSelection=null;installedQuery='';installedFilter='';installedPage=0;load();});
+window.addEventListener('popstate',()=>{const state=new URLSearchParams(location.search);activeHost=state.get('host')??'';showHosts=hostsView(state);filter.state=initialStatus(state);filter.page=0;repoSelection=null;installedQuery='';installedFilter='';installedPage=0;load();});
 if (demo) {
   $('#workspace-mode').textContent='Sample data';
   $('#demo-inventory-banner').hidden=false;

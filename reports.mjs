@@ -1,3 +1,4 @@
+import { timeZone } from './timezone.mjs';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import nodemailer from 'nodemailer';
@@ -106,7 +107,7 @@ export function reports(db, readInventory, env = process.env, clock = Date.now, 
     const enabled=cadence!=='manual' && body.enabled===true;
     requireValue(!enabled || recipients.length,'Enter at least one recipient for scheduled delivery.');
     const start=/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(wall)?wallToInstant(wall):null;
-    requireValue(cadence==='manual' || start!==null,'Choose a date and time that exists in Europe/Stockholm.');
+    requireValue(cadence==='manual' || start!==null,'Choose a date and time that exists in '+timeZone+'.');
     const unchanged=earlier && earlier.wall===wall && earlier.cadence===cadence && earlier.enabled;
     let due=null;
     if (enabled) {

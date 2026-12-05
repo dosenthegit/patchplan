@@ -1,3 +1,4 @@
+import { timeZone } from './timezone.mjs';
 import { vulnerabilities } from './vulnerabilities.mjs';
 import { patchManagement, patchChannels, isPatchPackage } from './patch-management.mjs';
 import { inventories, normalizeInventory } from './inventory.mjs';
@@ -5,8 +6,8 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
 const minute = 60_000;
-const stockholm = new Intl.DateTimeFormat('sv-SE', {
-  timeZone: 'Europe/Stockholm', year: 'numeric', month: '2-digit', day: '2-digit',
+const civilTime = new Intl.DateTimeFormat('sv-SE', {
+  timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
   hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
 });
 const windows = ['windows-update', 'winget'];
@@ -17,13 +18,15 @@ export class InputError extends Error {
 }
 const requireValue = (ok, message) => { if (!ok) throw new InputError(message); };
 const text = (value, limit) => typeof value === 'string' ? value.trim().slice(0, limit) : '';
-export const wallTime = t => stockholm.format(new Date(t)).replace(' ', 'T');
+export const wallTime = t => civilTime.format(new Date(t)).replace(' ', 'T');
 
 export function wallToInstant(wall) {
   const utc = Date.parse(wall + ':00Z');
   if (!Number.isFinite(utc)) return null;
-  // Stockholm uses UTC+01 and UTC+02. Choose the first occurrence when clocks go back.
-  return [utc - 120 * minute, utc - 60 * minute].find(t => wallTime(t) === wall) ?? null;
+  // Check offsets on both sides of possible transitions. On overlap use the first occurrence.
+  const day = 86_400_000;
+  const offsets = new Set([utc-day,utc,utc+day].map(t=>Date.parse(wallTime(t)+':00Z')-t));
+  return [...offsets].map(offset=>utc-offset).sort((a,b)=>a-b).find(t=>wallTime(t)===wall) ?? null;
 }
 
 export function nextDue(wall, repeat, after) {
@@ -145,8 +148,8 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
     const boots = new Map(query('SELECT host,boot FROM host_boot').all().map(row=>[row.host,row.boot]));
     const work = Map.groupBy(query("SELECT host,state FROM schedule_result WHERE state IN ('running','unknown')").all(),row=>row.host);
     const latest = Map.groupBy(query(`
-      SELECT host,channel,state,finished,action FROM (
-        SELECT q.host,q.channel,q.state,q.finished,r.action,ROW_NUMBER() OVER (
+      SELECT host,channel,state,finished,action,report FROM (
+        SELECT q.host,q.channel,q.state,q.finished,r.action,q.report,ROW_NUMBER() OVER (
           PARTITION BY q.host,r.action ORDER BY q.finished DESC,r.due DESC,r.rowid DESC
         ) AS position
         FROM schedule_result q JOIN schedule_run r ON r.id=q.run_id
@@ -161,7 +164,20 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
       const unresolved = last.filter(row=>['failed','action','missed'].includes(row.state) &&
         agents.some(agent=>agent.channel===row.channel) &&
         (row.action==='reboot' ? (boots.get(scan.id) ?? 0)<=row.finished : (scan.cleanScans[row.channel] ?? 0)<=row.finished));
-      const status = (state,reason,verified=null) => ({host:scan.id,os:scan.os,state,reason,verified,reportedOsVersion:scan.reportedOsVersion});
+      const issue = unresolved.find(row=>row.state==='failed') ?? unresolved[0];
+      let reportedError = '';
+      if (issue?.report) {
+        try { reportedError = JSON.parse(issue.report)?.message || ''; } catch {}
+      }
+      const status = (state,reason,verified=null) => ({
+        host:scan.id,os:scan.os,state,reason,verified,reportedOsVersion:scan.reportedOsVersion,
+        error:state==='Verified' ? '' : [
+          reason,
+          reportedError && reportedError !== reason ? reportedError : '',
+          scan.offers && reason!=='Patch updates are available.' ? 'Patch updates are available.' : '',
+          scan.awaitingScan ? 'Update offers are from the previous report. Waiting for a new scan after maintenance.' : ''
+        ].filter(Boolean).join(' ')
+      });
       if (active.some(row=>row.state==='unknown')) return status('Action required','A maintenance job has no confirmed result.');
       if (active.some(row=>row.state==='running')) return status('Started','Maintenance is in progress.');
       if (!agents.length) return status('Planned','No agent is registered.');
@@ -170,7 +186,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
       if (unresolved.length) return status('Action required','A maintenance job needs attention.');
       if (!agents.some(row=>row.channel===required)) return status('Action required','The required operating system agent is missing.');
       if (agents.some(row=>row.last_seen && now-row.last_seen>timeout)) return status('Action required','An agent has stopped reporting.');
-      if (!agents.some(row=>row.last_seen)) return status('Started','Waiting for the first agent contact.');
+      if (agents.some(row=>!row.last_seen)) return status('Started','Waiting for first contact from a registered agent.');
       if (scan.scanFailed) return status('Action required','A patch inventory scan could not be completed.');
       if (scan.status==='pending') return status('Action required','Patch updates are available.');
       if (scan.complete && agents.every(row=>row.last_seen)) {
@@ -298,7 +314,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
     requireValue(name && operations.includes(action), 'Enter a job name and action.');
     const needsStart = !existing || existing.next_due !== null || body.reschedule === true;
     const first = immediate ? now : needsStart && typeof wall === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(wall) ? wallToInstant(wall) : null;
-    requireValue(immediate || !needsStart || first !== null && first > now, 'Enter a valid future start time in Europe/Stockholm.');
+    requireValue(immediate || !needsStart || first !== null && first > now, 'Enter a valid future start time in '+timeZone+'.');
     requireValue(['once','daily','weekly'].includes(repeat), 'Select a valid recurrence.');
     requireValue(Number.isInteger(window) && window >= 5 && window <= 720, 'The start window must be 5–720 minutes.');
     requireValue(Number.isInteger(parallel) && parallel >= 1 && parallel <= 100, 'The concurrency limit must be 1–100.');
@@ -670,7 +686,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
       if (!key) return inventory.list();
       const entry = inventory.detail(key);
       if (!entry) throw new InputError('Host not found.',404);
-      return entry;
+      return {...entry,rebootRequired:rebootRequiredHosts().includes(key)};
     }
     if (path === '/api/schedule/agents' && method === 'GET') {
       const runners = listRunners();
@@ -704,6 +720,15 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
       return {queued:true};
     }
     if (path === '/api/schedule' && method === 'GET') { tick(now); return list(); }
+    if (path === '/api/schedule/install-all' && method === 'POST') {
+      requireValue(['linux','windows-update','winget'].includes(body.channel) && body.confirmed === true,
+        'Confirm installation for a valid update channel.');
+      const host = hosts().find(item=>item.id===body.host);
+      requireValue(host && query('SELECT 1 FROM ('+registeredRunners+') r WHERE r.host=? AND r.channel=?')
+        .get(body.host,body.channel), 'A registered agent is required for this host and channel.');
+      return addPlan({name:('Install all updates · '+host.name).slice(0,160),action:body.channel,
+        wall:wallTime(now),repeat:'once',window:60,parallel:1,scope:'selected',targets:[host.id],packages:'',all:true},now,true);
+    }
     if (path === '/api/schedule/plans' && method === 'POST') return addPlan(body,now);
     if (path === '/api/schedule/plan' && method === 'GET') {
       tick(now);

@@ -1,9 +1,10 @@
+import { timeZone } from '/workspace-timezone.js';
 import { isDemoMode } from './model.js';
 import { canRefreshInBackground, startAutoRefresh } from './auto-refresh.js';
 
 const $ = selector=>document.querySelector(selector);
 const escape = value=>String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[char]);
-const date = new Intl.DateTimeFormat('en-GB',{dateStyle:'short',timeStyle:'short',timeZone:'Europe/Stockholm'});
+const date = new Intl.DateTimeFormat('en-GB',{dateStyle:'short',timeStyle:'short',timeZone});
 const displayTime = time=>time ? date.format(time) : '—';
 const statuses = {completed:'Completed',partial:'Partial results',unsupported:'Coverage unverified',failed:'Failed'};
 const severityLevels = ['CRITICAL','HIGH','MEDIUM','LOW','UNKNOWN'];

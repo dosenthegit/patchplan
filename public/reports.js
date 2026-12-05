@@ -1,10 +1,11 @@
+import { timeZone } from '/workspace-timezone.js';
 import { isDemoMode } from './model.js';
 
 const demo = isDemoMode();
 const reportApi = demo ? '/api/demo/reports' : '/api/reports';
 const $ = selector => document.querySelector(selector);
 const e = value => String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[char]);
-const date = new Intl.DateTimeFormat('en-GB',{dateStyle:'medium',timeStyle:'short',timeZone:'Europe/Stockholm'});
+const date = new Intl.DateTimeFormat('en-GB',{dateStyle:'medium',timeStyle:'short',timeZone});
 const time = value=>value?date.format(value):'—';
 const scopes = {os:'Operating system',site:'Site',env:'Environment',group:'Host group'};
 const types = {patch:'Patch compliance',vulnerabilities:'Vulnerabilities (Linux)',winget:'WinGet'};
@@ -64,10 +65,10 @@ async function refresh() {
       '<td>'+time(run.started)+'</td><td>'+e(run.trigger==='manual'?'Manual':'Scheduled')+'</td><td>'+tag(label,tone)+'</td>'+
       '<td>'+e(run.detail||'—')+'</td></tr>';
   }).join('');
-  output.innerHTML=section('Saved reports',summary,rows?table(['Name / scope','Recipients','Recurrence','Next send (Stockholm)','Status','Actions'],rows):
+  output.innerHTML=section('Saved reports',summary,rows?table(['Name / scope','Recipients','Recurrence','Next send ('+timeZone+')','Status','Actions'],rows):
     empty('Create a report to download a PDF or set up delivery.'))+
     section('Delivery history','Most recent 50 deliveries. Acceptance confirms SMTP submission.',history?
-    table(['Report','Started (Stockholm)','Trigger','Status','Details'],history):empty('No email deliveries yet.'));
+    table(['Report','Started ('+timeZone+')','Trigger','Status','Details'],history):empty('No email deliveries yet.'));
 }
 const field = (label,html,full=false)=>'<label class="field'+(full?' full':'')+'"><span>'+label+'</span>'+html+'</label>';
 const select = (name,options,current)=>'<select name="'+name+'">'+options.map(([label,value])=>
@@ -123,7 +124,7 @@ function edit(report) {
     '<div class="form-grid">'+reportFields(r)+
     field('Delivery',select('cadence',Object.entries(cadence).map(([id,label])=>[label,id]),r.cadence))+
     field('Recipients','<textarea name="recipients" rows="3" placeholder="ops@example.com, patching@example.com">'+e(r.recipients.join(', '))+'</textarea>',true)+
-    '<div id="report-start">'+field('First send (Europe/Stockholm)','<input name="wall" type="datetime-local" value="'+e(r.wall)+'">')+
+    '<div id="report-start">'+field('First send ('+timeZone+')','<input name="wall" type="datetime-local" value="'+e(r.wall)+'">')+
     '<label class="check-inline"><input name="enabled" type="checkbox"'+(r.enabled?' checked':'')+'> Enable scheduled delivery</label></div></div>',
     'Save report',async form=>{
       const pick = key=>String(form.get(key)??'');

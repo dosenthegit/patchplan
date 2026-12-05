@@ -118,6 +118,9 @@ function ConvertFrom-WinGetUpgradeTable([string]$Log) {
     $explicitlyEmpty = $false
     $hasData = $false
     $skipped = 0
+    $unreadable = [Collections.Generic.List[string]]::new()
+    $offsets = @()
+    $header = $null
     $unknownVersions = 0
     $escape = ([char]27).ToString()
     foreach ($line in ($Log -split '[\r\n]+')) {
@@ -130,10 +133,14 @@ function ConvertFrom-WinGetUpgradeTable([string]$Log) {
             $unknownVersions = [int]$Matches.count
             continue
         }
+        if (-not $seenSeparator -and $clean -match '^Name\s+Id\s+Version\s+Available(?:\s+Source)?$') {
+            $header = $clean
+        }
         if ($clean -match '^-{6,}$') {
             # Subsequent tables can contain packages requiring explicit targeting.
             if ($seenSeparator) { break }
             $seenSeparator = $true
+            if ($header) { $offsets = @([regex]::Matches($header, '\S+') | ForEach-Object Index) }
             continue
         }
         if (-not $seenSeparator -or -not $clean) { continue }
@@ -141,15 +148,27 @@ function ConvertFrom-WinGetUpgradeTable([string]$Log) {
         if ($clean -match '^The following packages have an upgrade available' -and $hasData) { break }
         $hasData = $true
         $columns = $clean -split '(?: {2,}|\t+)'
+        if ($offsets.Count -ge 4 -and $clean.Length -gt $offsets[3] -and
+            $clean -notmatch '[^\x00-\x7F]') {
+            $fixed = @(for ($i=0; $i -lt $offsets.Count; $i++) {
+                $start = $offsets[$i]
+                if ($start -ge $clean.Length) { '' ; continue }
+                $end = if ($i+1 -lt $offsets.Count) { [Math]::Min($offsets[$i+1],$clean.Length) } else { $clean.Length }
+                $clean.Substring($start,$end-$start).Trim()
+            })
+            if ($fixed[1] -match '^[A-Za-z0-9][A-Za-z0-9._-]{0,149}$' -and
+                $fixed[2] -match '^\S+$' -and $fixed[3] -match '^\S+$') { $columns = $fixed }
+        }
         if ($columns.Count -notin 4,5 -or $columns[1] -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,149}$' -or
-            $columns[1].EndsWith('...') -or $columns[3] -match '(?:\.{3}|\u2026)$') {
+            $columns[1].EndsWith('...') -or $columns[2] -match '(?:\.{3}|\u2026)$' -or $columns[3] -match '(?:\.{3}|\u2026)$') {
             $skipped++
+            if ($unreadable.Count -lt 10) { $unreadable.Add($clean.Substring(0,[Math]::Min(500,$clean.Length))) }
             continue
         }
         $source = if ($columns.Count -eq 5) { $columns[4] } else { '' }
         $rows.Add(@{name=$columns[0];id=$columns[1];current=$columns[2];candidate=$columns[3];source=$source})
     }
-    return @{rows=$rows.ToArray();skipped=$skipped;unknownVersions=$unknownVersions;complete=($skipped -eq 0 -and ($explicitlyEmpty -or ($seenSeparator -and $hasData)))}
+    return @{rows=$rows.ToArray();skipped=$skipped;unreadable=$unreadable.ToArray();unknownVersions=$unknownVersions;complete=($skipped -eq 0 -and ($explicitlyEmpty -or ($seenSeparator -and $hasData)))}
 }
 
 function Read-WinGetUpgradeResult([hashtable]$Result, [hashtable]$Snapshot) {
@@ -166,6 +185,9 @@ function Read-WinGetUpgradeResult([hashtable]$Result, [hashtable]$Snapshot) {
     $knownEmpty = $exitCode -in '8A150014','8A15002B' -and -not $parsed.rows.Count -and -not $parsed.skipped
     $Snapshot.updateState = if ($parsed.complete -or $knownEmpty) { 'ok' } else { 'partial' }
     if ($parsed.skipped) {
+        if (Get-Command Write-RunnerLog -CommandType Function -ErrorAction SilentlyContinue) {
+            foreach ($row in $parsed.unreadable) { Write-RunnerLog 'winget-unreadable-row' @{row=$row} }
+        }
         $Snapshot.notes += "WinGet skipped $($parsed.skipped) row(s) with truncated or unreadable fields."
     } elseif ($Snapshot.updateState -eq 'partial') {
         $Snapshot.notes += 'WinGet did not return a readable upgrade table.'
@@ -211,8 +233,11 @@ function Get-WinGetCliInventory([hashtable]$Snapshot) {
     } catch { $Snapshot.notes += 'WinGet could not read installed applications.' }
 }
 
-function Get-WinGetSystemInventory([hashtable]$Snapshot) {
-    try { Import-PatchplanWinGetModule }
+function Get-WinGetSystemInventory([hashtable]$Snapshot, [switch]$Interactive) {
+    try {
+        if ($Interactive) { Import-Module Microsoft.WinGet.Client -ErrorAction Stop }
+        else { Import-PatchplanWinGetModule }
+    }
     catch {
         $Snapshot.updateState = 'unsupported'
         $Snapshot.repoState = 'unsupported'
@@ -227,7 +252,7 @@ function Get-WinGetSystemInventory([hashtable]$Snapshot) {
         $Snapshot.repoState = 'ok'
     } catch { $Snapshot.notes += 'WinGet could not list its sources.' }
     try {
-        $packages = @(Get-WinGetPackage -AcceptSourceAgreements)
+        $packages = @(Get-WinGetPackage -AcceptSourceAgreements -ErrorAction Stop)
         $Snapshot.updates = @(foreach ($pkg in ($packages | Where-Object IsUpdateAvailable)) {
             $candidate = if ($pkg.PSObject.Properties['AvailableVersions']) { $pkg.AvailableVersions | Select-Object -First 1 } else { '' }
             @{id=[string]$pkg.Id; name=[string]$pkg.Name; current=[string]$pkg.InstalledVersion; candidate=[string]$candidate; source=[string]$pkg.Source}
@@ -241,6 +266,9 @@ function Get-WinGetSystemInventory([hashtable]$Snapshot) {
               comparison=$(if (-not $latest -or $current -eq 'Unknown') {'unknown'} elseif ($current -eq $latest) {'current'} else {'different'}) }
         })
         Save-InstalledPackages $Snapshot $installed 'ok'
+        if (@($Snapshot.updates | Where-Object { -not $_.id -or -not $_.candidate }).Count) {
+            throw 'Microsoft.WinGet.Client returned incomplete upgrade records.'
+        }
         $Snapshot.total = $Snapshot.updates.Count
         $Snapshot.updateState = 'ok'
     } catch { $Snapshot.notes += 'Microsoft.WinGet.Client could not list available upgrades.' }
@@ -255,7 +283,10 @@ function Get-PatchplanInventory {
     } elseif ($settings.PSObject.Properties['wingetSystem'] -and $settings.wingetSystem) {
         Get-WinGetSystemInventory $snapshot
     } else {
-        Get-WinGetCliInventory $snapshot
+        $structured = $snapshot.Clone()
+        Get-WinGetSystemInventory $structured -Interactive
+        if ($structured.updateState -eq 'ok') { $snapshot = $structured }
+        else { Get-WinGetCliInventory $snapshot }
     }
     $snapshot.truncated = $snapshot.total -gt 500 -or $snapshot.repos.Count -gt 100
     $snapshot.updates = @($snapshot.updates | Sort-Object -Property @{Expression={if ($_.ContainsKey('security')) { $_.security } else { $false }};Descending=$true},id | Select-Object -First 500)

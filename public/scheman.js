@@ -1,3 +1,4 @@
+import { timeZone } from '/workspace-timezone.js';
 import { canRefreshInBackground, startAutoRefresh } from './auto-refresh.js';
 import { isDemoMode } from './model.js';
 const demo = isDemoMode();
@@ -20,7 +21,7 @@ let hostsById, registeredChannels, info, submit, focused, currentRun = '', resul
 let resultGroup='all', resultSearch='', resultRequest=0;
 const resultFilters=[['all','All results'],['issues','Issues'],['waiting','Waiting'],['running','Running'],['successful','Successful'],['cancelled','Cancelled']];
 const time = value => value ? new Intl.DateTimeFormat('en-GB',{
-  dateStyle:'short',timeStyle:'short',timeZone:'Europe/Stockholm'
+  dateStyle:'short',timeStyle:'short',timeZone
 }).format(value) : '—';
 const hostsLabel = count => count === 1 ? '1 host' : count + ' hosts';
 const unique = items => [...new Set(items)].filter(Boolean).sort((a,b)=>a.localeCompare(b,'en'));
@@ -87,7 +88,7 @@ function render() {
     '</td><td>'+r.done+' / '+r.total+'</td><td>'+r.waiting+'</td><td>'+r.running+'</td><td>'+r.issues+
     '</td><td>'+tag(...planStates[state])+'</td><td>'+button('View host results','run',r.id)+'</td></tr>';
   }).join('');
-  out.innerHTML = panel('Schedules','Start times use Europe/Stockholm. Target hosts are saved when you create the schedule.',
+  out.innerHTML = panel('Schedules','Start times use '+timeZone+'. Target hosts are saved when you create the schedule.',
     plans?table(['Job','Package / KB','Hosts','Recurrence','Next start','Start window / limit','Status',''],plans):empty('Create a schedule for patching or restarting hosts.'),false)+
     panel('Run history','The latest 80 runs with results and installed packages for each host.',
     runs?table(['Job','Start time','Latest start','Successful','Waiting','Running','Issues','Status',''],runs):empty('No runs yet.'))+
@@ -131,7 +132,7 @@ function open(title, intro, html, label, handler) {
 }
 const matches = (h, action) => !h.removing && (action==='reboot'||channel(h).includes(action==='trivy'?'linux':action));
 const val = (form, key) => String(form.get(key)??'').trim();
-function planForm(plan) {
+function planForm(plan, rebootHost = null) {
   if (!info?.inventory.length) return notify('Add hosts to your inventory first.');
   const available = info.inventory;
   const optionalStart = Boolean(plan && plan.next_due === null);
@@ -140,10 +141,10 @@ function planForm(plan) {
     'Choose the action, target hosts and start time.';
   open(title,description,
     '<div class="form-grid">'+
-    field('Job name','<input name="name" maxlength="160" value="'+e(plan?.name)+'" required>')+
-    field('Action',combo('action',Object.entries(actions),plan?.action))+
+    field('Job name','<input name="name" maxlength="160" value="'+e(plan?.name ?? (rebootHost ? 'Reboot · '+rebootHost.name : ''))+'" required>')+
+    field('Action',combo('action',Object.entries(actions),plan?.action ?? (rebootHost ? 'reboot' : undefined)))+
     (optionalStart?'<label class="field full"><span><input type="checkbox" name="reschedule"> Set a new start time</span></label>':'')+
-    field('Start time (Stockholm)','<input type="datetime-local" name="wall" value="'+e(plan?.nextWall)+'" '+(optionalStart?'disabled':'required')+'>')+
+    field('Start time ('+timeZone+')','<input type="datetime-local" name="wall" value="'+e(plan?.nextWall)+'" '+(optionalStart?'disabled':'required')+'>')+
     field('Recurrence',combo('repeat',Object.entries(recurrence),plan?.repeat))+
     field('Start window (minutes)','<input type="number" name="window" min="5" max="720" value="'+(plan?.window_minutes??60)+'" required>')+
     field('Maximum concurrent hosts','<input type="number" name="parallel" min="1" max="100" value="'+(plan?.parallel??1)+'" required>')+
@@ -167,7 +168,7 @@ function planForm(plan) {
       notify('Schedule saved.');
     });
   $('#group-picker').querySelectorAll('select').forEach(select=>{select.required=false;});
-  buildPicker(plan?.targets.map(target=>target.id));
+  buildPicker(rebootHost ? [rebootHost.id] : plan?.targets.map(target=>target.id));
 }
 function updateStartFields(form) {
   const hasStart = !form.elements.reschedule || form.elements.reschedule.checked;
@@ -300,6 +301,13 @@ if (demo) {
   $('.context').innerHTML='<i></i>Sample data';
   $('.page-head p').textContent='Explore sample schedules and run results.';
 }
-refresh().catch(error=>notify(error.message));
+refresh().then(()=>{
+  const hostId = new URLSearchParams(location.search).get('reboot');
+  if (!hostId || demo) return;
+  if (!info?.canSchedule) return notify('You do not have permission to schedule a restart.');
+  const host = hostsById.get(hostId);
+  if (!host || !matches(host,'reboot')) return notify('This host is unavailable for scheduling.');
+  planForm(undefined,host);
+}).catch(error=>notify(error.message));
 
 if (!demo) startAutoRefresh(()=>refresh(true));

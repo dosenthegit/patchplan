@@ -1,3 +1,4 @@
+import { timeZone } from '/workspace-timezone.js';
 import { canRefreshInBackground, startAutoRefresh } from './auto-refresh.js';
 import { oses, states, agents, errors, guide, empty, keyFor, id, agentStatus, nextStep, outcome, runnerContact, guideTaskKey, importCsv, csvCell, example, normalizeWorkspace, isDemoMode } from './model.js';
 
@@ -23,7 +24,7 @@ const paths = {
 const icon = (name, size = 20) => '<svg aria-hidden="true" width="'+size+'" height="'+size+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="'+paths[name]+'"/></svg>';
 const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 const $ = selector => document.querySelector(selector);
-const fmt = value => value ? new Intl.DateTimeFormat('en-GB', { dateStyle:'short', timeStyle:'short', timeZone:'Europe/Stockholm' }).format(new Date(value)) : '—';
+const fmt = value => value ? new Intl.DateTimeFormat('en-GB', { dateStyle:'short', timeStyle:'short', timeZone }).format(new Date(value)) : '—';
 function localTime(value) {
   if (!value) return '';
   const date = new Date(value);
@@ -264,10 +265,10 @@ function overview() {
       row.name+(row.version==='Unknown version'||row.name.includes(row.version)?'':' · '+row.version))+'</th><td>'+number.format(row.count)+'</td>'+
       '<td>'+percent.format(portion(row.count))+'</td></tr>').join('')).join('');
   return title+message+metrics([
-    ['Total hosts',number.format(stats.total),'Registered in host inventory','server','blue'],
+    ['Total hosts',number.format(stats.total),'Registered in host inventory','server','blue','all-hosts'],
     ...patchLevels.map(([label,count,tone],i)=>[label,number.format(count),
-      [number.format(stats.offers)+' update offers across hosts','Current scans show no updates','Missing, stale or incomplete scans'][i],
-      ['box','shield','info'][i],tone])
+      [number.format(stats.offers)+' update offers across hosts'+(stats.awaitingScan?' · '+number.format(stats.awaitingScan)+' awaiting a new scan':''),'Current scans show no updates','Missing, stale or incomplete scans'][i],
+      ['box','shield','info'][i],tone,['open-patches','','hosts-with-incomplete-inventory'][i]])
   ])+'<p class="muted">Scans are current for 12 hours. All registered update channels must report before a host can be marked clear.'+
     (serverTime?' Last refreshed '+fmt(serverTime)+'.':'')+'</p><section class="panel space-top">'+panelTitle('Operating systems and versions','Shows the reported OS when available and the recorded OS otherwise.')+
     (distribution?'<div class="table-wrap"><table class="os-table"><thead><tr><th scope="col">Operating system / version</th><th scope="col">Hosts</th><th scope="col">Share of all hosts</th></tr></thead><tbody>'+distribution+'</tbody></table></div>':
@@ -378,7 +379,8 @@ function agentRow(host) {
   const scanner = trivy ? '<div class="agent-channel"><b>Trivy</b>'+
     (trivy.trivyAvailable ? tag(runnerContact([{last_seen:trivy.trivySeen}],data().threshold).status) : '<small>Agent update required</small>')+
     '<a class="text-btn" href="/vulnerabilities?host='+encodeURIComponent(host.id)+'">Scan results</a></div>' : '';
-  return '<tr><td><b>'+esc(host.name)+'</b><small>'+esc(host.os+' · '+host.site)+'</small></td><td>'+
+  return '<tr><td><button type="button" class="text-btn" data-action="agent-host:'+esc(host.id)+'"><b>'+
+    esc(host.name)+'</b></button><small>'+esc(host.os+' · '+host.site)+'</small></td><td>'+
     tag(summary.status)+'</td><td><div class="agent-channels">'+channels+scanner+'</div></td><td>'+
     (admin?'<button type="button" class="button" data-action="agent-token:'+esc(host.id)+'">Manage token</button>':'')+'</td></tr>';
 }
@@ -463,7 +465,7 @@ function historyView() {
   return header('History','Review changes to the inventory, run results, checks and settings.',
     !demo && securityInfo?.role==='admin'?'<a class="button" href="/api/security/audit">Security audit (JSON)</a>':'')+
     '<section class="panel">'+panelTitle('Change history')+
-    (list.length?'<div class="table-wrap"><table><thead><tr><th>Time (Stockholm)</th><th>Change</th><th>Details</th></tr></thead><tbody>'+
+    (list.length?'<div class="table-wrap"><table><thead><tr><th>Time ('+timeZone+')</th><th>Change</th><th>Details</th></tr></thead><tbody>'+
       list.slice(start,start+30).map(item=>'<tr><td>'+fmt(item.time)+'</td><td><b>'+esc(item.title)+'</b></td><td>'+esc(item.detail)+'</td></tr>').join('')+
       '</tbody></table></div>'+pager(page,maxPage,'history-page',(start+1)+'–'+Math.min(start+30,list.length)+' of '+list.length+' changes'):
       emptyState('history','No history yet','Changes are recorded when you save information or complete checks.'))+'</section>'+
@@ -567,6 +569,7 @@ function forceRemovalForm(host) {
 function hostForm(h) {
   if (h && removalStatus(h)) return hostRemovalForm(h);
   const item = h ?? {os:'Linux',state:'Planned',agent:'Unknown'};
+  const automatic = h && !demo ? rolloutFor(h) : null;
   const reportedVersion = h ? reportedOsVersion(h) : '';
   showDialog(h?h.name:'Add host', h?'Edit inventory and record checks. Times use your device time zone.':'Enter host, environment and agent details.',
     '<section data-alpine-prerequisites class="agent-install-section" hidden><h3>Alpine prerequisites</h3>'+
@@ -579,18 +582,16 @@ function hostForm(h) {
     field('Site',input('site',item.site,'required maxlength="100"'))+
     field('Environment',input('env',item.env,'required maxlength="100"'))+
     field('Host group',input('group',item.group,'required maxlength="100"'))+
-    (h && !demo?'<div class="field"><span>Automatic rollout status</span><div>'+tag(rolloutFor(h).state)+
-      '<small class="muted"> '+esc(rolloutFor(h).reason)+'</small></div></div>':'')+
-    field(demo?'Rollout status':'Recorded rollout status',select('state',states,item.state))+
+    field(demo?'Rollout status':'Recorded rollout status',automatic?
+      input('state',automatic.state,'readonly title="'+esc(automatic.reason)+'"'):select('state',states,item.state))+
     (demo ? field('Agent status',select('agent',agents,item.agent))+
       field('Last observed agent report',input('report',localTime(item.report),'type="datetime-local"')) : '')+
-    field(demo?'Verified at':'Manual verification time',input('verified',localTime(item.verified),'type="datetime-local"'))+
-    field('Verification evidence',area('evidence',item.evidence,'maxlength="2000" placeholder="For example, a log, agent report or completed check"'),true)+
+    field(demo?'Verified at':'Verification time',input('verified',localTime(automatic ? automatic.verified : item.verified),'type="datetime-local"'+(automatic?' readonly':'')))+
+    field('Verification evidence',area('evidence',automatic ? (automatic.verified ? 'Agent report · '+automatic.reason : '') : item.evidence,(automatic?'readonly ':'')+'maxlength="2000" placeholder="For example, a log, agent report or completed check"'),true)+
     field('Error type',select('errorType',[['None recorded',''],...errors],item.errorType))+
     field('Next action',input('next',item.next,'maxlength="200"'))+
-    field('Error message',area('error',item.error,'maxlength="4000"'),true)+
-    field('Note',area('note',item.note,'maxlength="2000"'),true)+'</div>'+
-    (h && (!demo || sampleHostIds.has(h.id)) ? '<div><a class="button" href="/patches?host='+encodeURIComponent(h.id)+'">Open patch management</a></div>' : ''),
+    field('Error message',area('error',automatic ? (automatic.error || 'No issues reported') : item.error,(automatic?'readonly ':'')+'maxlength="4000"'),true)+
+    field('Note',area('note',item.note,'maxlength="2000"'),true)+'</div>',
     'Save host', async form=>{
       const record = {id:h?.id??id()};
       for (const key of ['name','os','osVersion','site','env','group','state','evidence','errorType','next','error','note']) record[key]=get(form,key);
@@ -600,16 +601,20 @@ function hostForm(h) {
       record.report = demo && get(form,'report')!==localTime(item.report) ? readTime(get(form,'report')) : item.report ?? '';
       record.verified = get(form,'verified')===localTime(item.verified) ? item.verified ?? '' : readTime(get(form,'verified'));
       if (demo && (record.agent==='Reporting' || record.report)) validateTime(record.report,'The agent report time');
-      if (record.verified || record.state==='Verified') validateTime(record.verified,'The verification time');
-      if (record.state==='Verified' && !record.evidence) throw new Error('Enter evidence before marking the host as verified.');
-      if (record.state==='Failed' && (!record.errorType || !record.error)) throw new Error('Enter an error type and message.');
+      if (automatic) Object.assign(record,{state:item.state, verified:item.verified ?? '', evidence:item.evidence ?? '',error:item.error ?? ''});
+      if (!automatic && (record.verified || record.state==='Verified')) validateTime(record.verified,'The verification time');
+      if (!automatic && record.state==='Verified' && !record.evidence) throw new Error('Enter evidence before marking the host as verified.');
+      if (!automatic && record.state==='Failed' && (!record.errorType || !record.error)) throw new Error('Enter an error type and message.');
       await commit(d=>{
         if (d.hosts.some(other=>other.id!==record.id&&keyFor(other)===keyFor(record))) throw new Error('A host with the same name, site and environment already exists.');
         if (h) d.hosts[d.hosts.findIndex(row=>row.id===h.id)] = record;
         else d.hosts.push(record);
       },{title:h?'Host updated':'Host added',detail:(h&&h.name!==record.name?h.name+' → ':'')+record.name+' · '+record.state+(record.errorType?' · '+record.errorType:'')});
       return !h && !demo && isAlpineHost(record.os,record.osVersion) ? {alpineHost:record.id} : 'Host saved.';
-    }, h?hostDeleteControl(h):'');
+    }, h?'<div class="host-footer-actions">'+hostDeleteControl(h)+
+      ((!demo || sampleHostIds.has(h.id))?'<a class="button" href="/patches?host='+encodeURIComponent(h.id)+'">Open patch management</a>':'')+
+      (!demo && ['admin','operator'].includes(securityInfo?.role) && rebootRequired.has(h.id)?
+        '<a class="button reboot-warning" href="/schedules?reboot='+encodeURIComponent(h.id)+'">Reboot host</a>':'')+'</div>':'');
   const form = $('#edit-form');
   if (reportedVersion) {
     const version = form.elements.osVersion;
@@ -728,6 +733,9 @@ document.addEventListener('click', event => {
       go('overview');
       if (!demo&&!liveReady) load();
     },
+    'all-hosts':()=>go('hosts'),
+    'open-patches':()=>location.assign('/patches'),
+    'hosts-with-incomplete-inventory':()=>location.assign('/patches?view=hosts&status=incomplete'),
     'reload':()=>load(),
     'refresh-contacts':()=>updateContacts(),
     'refresh-dashboard':()=>refreshDashboard(),
@@ -735,6 +743,12 @@ document.addEventListener('click', event => {
     'agent-filter':()=>go('agents',{agent:agents[Number(a)]}),
     'host-page':()=>{hostPage=Number(a);updateHostResults();},
     'history-page':()=>{historyPage=Number(a);render();},
+    'agent-host':()=>{
+      const host=d.hosts.find(item=>item.id===a);
+      if (!host) return;
+      go('hosts');
+      hostForm(host);
+    },
     'host-new':()=>hostForm(),
     'hosts-bulk':()=>bulkHostsForm(),
     'host':()=>hostForm(d.hosts.find(h=>h.id===a)),
