@@ -1,7 +1,7 @@
 import { timeZone } from '/workspace-timezone.js';
 import { canRefreshInBackground, startAutoRefresh } from './auto-refresh.js';
 import { isDemoMode } from './model.js';
-import { showPatchManagement, refreshPatchRows } from './patchhantering.js?v=2.0.63';
+import { showPatchManagement, refreshPatchRows } from './patchhantering.js?v=2.0.66';
 
 const $ = selector => document.querySelector(selector);
 const escape = value => String(value ?? '').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
@@ -17,7 +17,7 @@ const sortText = (a,b) => a.localeCompare(b,'en');
 const count = n => new Intl.NumberFormat('en-GB').format(n);
 const fmt = value => value ? date.format(value) : '—';
 const stale = (stamp, state, current) => current - stamp > (state === 'error' ? 3 : 12)*3600000;
-const filter = {query:'',os:'',site:'',env:'',group:'',state:initialStatus(params),page:0};
+const filter = {query:'',os:'',distribution:'',site:'',env:'',group:'',state:initialStatus(params),page:0};
 let installingAll = false;
 let info = null, activeHost = params.get('host') ?? '', loadId = 0, channel = '';
 let repoSelection = null, repoQuery = '', repoPage = 0;
@@ -57,9 +57,9 @@ function inventoryState(snapshots, serverTime) {
 function renderOverview() {
   const {hosts,snapshots,serverTime} = info;
   const byHost = Map.groupBy(snapshots,snap=>snap.host);
-  const fields = [['Operating system','os'],['Site','site'],['Environment','env'],['Host group','group']];
+  const fields = [['Operating system','os'],['Distribution','distribution'],['Site','site'],['Environment','env'],['Host group','group']];
   const menus = fields.map(([label,key])=>'<select aria-label="'+label+'" data-filter="'+key+'">'+
-    options(label,[...new Set(hosts.map(host=>host[key]).filter(Boolean))].sort(sortText),filter[key])+'</select>').join('');
+    options(label,[...new Set(hosts.filter(host=>key!=='distribution'||!filter.os||host.os===filter.os).map(host=>host[key]).filter(Boolean))].sort(sortText),filter[key])+'</select>').join('');
   const toolbar = '<div class="filter-bar schedule-filters"><label class="search"><input type="search" id="inventory-query" aria-label="Search hosts" placeholder="Search hosts…" value="'+escape(filter.query)+'"></label>'+
     '<div class="filter-controls">'+menus+'<select aria-label="Patch status" data-filter="state">'+
     options('Patch status',['Incomplete inventory','Updates available','No updates available','No report','Stale report','Partial results or errors','Unsupported'],filter.state)+'</select>'+'</div></div>';
@@ -75,7 +75,7 @@ function renderHostRows(byHost = Map.groupBy(info.snapshots,s=>s.host), serverTi
     const hasUpdates = snapshots.some(scan=>['ok','partial'].includes(scan.update_state) && scan.total>0 && scan.active!==0 && scan.after_patch!==0 && !stale(scan.received,scan.update_state,serverTime));
     const matchStatus = filter.state==='Incomplete inventory' ? info.coverage?.[host.id]?.status==='unknown' :
       filter.state==='Updates available' ? hasUpdates : filter.state===state;
-    return (!filter.state||matchStatus)&&['os','site','env','group'].every(key=>!filter[key]||filter[key]===host[key])&&
+    return (!filter.state||matchStatus)&&['os','distribution','site','env','group'].every(key=>!filter[key]||filter[key]===host[key])&&
       (!search||[host.name,host.site,host.env,host.group].join(' ').toLocaleLowerCase('en').includes(search));
   }).sort((a,b)=>sortText(a.name,b.name));
   const size=25,max=Math.max(1,Math.ceil(matches.length/size));
@@ -372,7 +372,14 @@ document.addEventListener('input',event=>{
 });
 document.addEventListener('change',event=>{
   const input=event.target;
-  if (input.dataset.filter) { filter[input.dataset.filter]=input.value; filter.page=0; renderHostRows(); }
+  if (input.dataset.filter) { const key=input.dataset.filter;
+    filter[key]=input.value;
+    filter.page=0;
+    if (key==='os') {
+      if (!info.hosts.some(host=>(!filter.os || host.os===filter.os) && host.distribution===filter.distribution)) filter.distribution='';
+      renderOverview();
+      $('[data-filter="os"]').focus();
+    } else renderHostRows(); }
   if (input.id==='inventory-channel') { channel=input.value; repoSelection=null; installedQuery=''; installedFilter=''; installedPage=0; renderDetail(); $('#inventory-channel').focus(); }
   if (input.id==='installed-filter') { installedFilter=input.value; installedPage=0; renderInstalledRows(); }
 });

@@ -171,6 +171,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
       }
       const status = (state,reason,verified=null) => ({
         host:scan.id,os:scan.os,state,reason,verified,reportedOsVersion:scan.reportedOsVersion,
+        reportedOsName:scan.reportedOsName,
         offers:scan.offers,awaitingScan:scan.awaitingScan,inventoryIssues:scan.inventoryIssues,
         error:state==='Verified' ? '' : [
           reason,
@@ -309,7 +310,9 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
   }
 
   function planValues(body, now, existing, immediate = false) {
-    const inventory = hosts();
+    const candidates = hosts();
+    const distros = body.distribution ? inventory.distributionByHost() : null;
+    const inDistribution = host => !distros || (distros.get(host.id) ?? 'Unknown')===body.distribution;
     const name = text(body.name, 160);
     const action = body.action, wall = body.wall, repeat = body.repeat;
     const window = body.window, parallel = body.parallel;
@@ -327,12 +330,13 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
     let targets;
     if (body.scope === 'selected' && Array.isArray(body.targets)) {
       const selected = new Set(body.targets);
-      targets = inventory.filter(h => selected.has(h.id));
+      targets = candidates.filter(h => selected.has(h.id));
+      requireValue(targets.every(inDistribution), 'A selected host no longer matches the distribution.');
       requireValue(targets.length === selected.size, 'One of the hosts is no longer in the inventory.');
     } else if (body.scope === 'group') {
       requireValue(typeof body.group === 'string' && body.group.length && typeof body.site === 'string' && typeof body.env === 'string',
         'Select a host group and valid environment filters.');
-      targets = inventory.filter(h => h.group === body.group && (!body.site || h.site === body.site) && (!body.env || h.env === body.env) &&
+      targets = candidates.filter(h => inDistribution(h) && h.group === body.group && (!body.site || h.site === body.site) && (!body.env || h.env === body.env) &&
         (action === 'reboot' || h.os === (['linux','trivy'].includes(action) ? 'Linux' : 'Windows')) && !excluded.has(h.id));
     } else throw new InputError('Select individual hosts or a host group.');
     requireValue(!targets.some(target=>excluded.has(target.id)), 'A target host is being removed. Exclude it from this schedule.');
@@ -354,6 +358,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
 
   function planPatch(body, now) {
     const {channel, package:packageId, when, selected, requestId} = body;
+    const distribution = text(body.distribution,120);
     requireValue(patchChannels.includes(channel) && isPatchPackage(channel,packageId), 'The patch has no unambiguous package ID.');
     requireValue(when === 'now' || when === 'scheduled', 'Choose an immediate or scheduled start.');
     requireValue(typeof requestId === 'string' && /^[a-f0-9-]{36}$/.test(requestId), 'Invalid job ID.');
@@ -361,7 +366,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
       selected.every(item=>typeof item?.host === 'string' && typeof item?.version === 'string'), 'Select at least one host.');
     const expected = new Map(selected.map(item=>[item.host,item.version]));
     requireValue(expected.size===selected.length, 'The same host was selected more than once.');
-    const fingerprint = digest(JSON.stringify([channel,packageId,when,body.wall,body.parallel,
+    const fingerprint = digest(JSON.stringify([channel,packageId,when,body.wall,body.parallel,...(distribution ? [distribution] : []),
       [...expected].sort(([a],[b])=>a.localeCompare(b))])).toString('hex');
     return transaction(() => {
       const earlier = query('SELECT fingerprint,plan_id FROM patch_management_request WHERE id=?').get(requestId);
@@ -369,7 +374,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
         if (earlier.fingerprint !== fingerprint) throw new InputError('The job has already been submitted. Reopen the patch to schedule another job.',409);
         return {id:earlier.plan_id};
       }
-      const offers = patches.selected(channel,packageId,[...expected.keys()]);
+      const offers = patches.selected(channel,packageId,[...expected.keys()],distribution);
       if (offers.length !== expected.size || offers.some(item=>!item.selectable || item.version!==expected.get(item.host))) {
         throw new InputError('A patch report or agent registration has changed. Reload the patch list and select the hosts again.',409);
       }
@@ -527,7 +532,8 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
   function list() {
     const data = workspace();
     const excluded = new Set(query('SELECT host FROM host_removal').all().map(row=>row.host));
-    const inventory = data.hosts.map(({id,name,site,env,group,os})=>({id,name,site,env,group,os,removing:excluded.has(id)}));
+    const distros = inventory.distributionByHost();
+    const hostInventory = data.hosts.map(({id,name,site,env,group,os})=>({id,name,site,env,group,os,distribution:distros.get(id) ?? 'Unknown',removing:excluded.has(id)}));
     const plans = query(`SELECT p.*,
       EXISTS(SELECT 1 FROM schedule_run r JOIN schedule_result q ON q.run_id=r.id WHERE r.plan_id=p.id AND q.state='waiting') AS waiting,
       EXISTS(SELECT 1 FROM schedule_run r JOIN schedule_result q ON q.run_id=r.id WHERE r.plan_id=p.id AND q.state='running') AS running
@@ -544,7 +550,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
       (SELECT count(*) FROM schedule_result WHERE run_id=r.id AND state IN ('failed','action','unknown','missed')) AS issues
       ,(SELECT count(*) FROM schedule_result WHERE run_id=r.id AND state='cancelled') AS cancelled
       FROM schedule_run r ORDER BY r.due DESC,r.rowid DESC LIMIT 80`).all();
-    return { inventory, plans, runners, runs, serverTime:clock(), contactThresholdHours:contactThreshold(data) };
+    return { inventory:hostInventory, plans, runners, runs, serverTime:clock(), contactThresholdHours:contactThreshold(data) };
   }
 
   function enrollmentEntry(auth, fingerprint, now) {

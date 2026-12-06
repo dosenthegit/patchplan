@@ -71,6 +71,30 @@ export function normalizeInventory(raw) {
 
 export const inventoryChangingStates = "'installed','verified','action','failed','noop'";
 
+const distributions = [
+  [/^ubuntu\b/i,'Ubuntu'], [/^alpine\b/i,'Alpine Linux'], [/^debian\b/i,'Debian'],
+  [/^rocky\b/i,'Rocky Linux'], [/^almalinux\b/i,'AlmaLinux'], [/^red hat\b/i,'Red Hat Enterprise Linux'],
+  [/^opensuse\b/i,'openSUSE'], [/^fedora\b/i,'Fedora'], [/^centos\b/i,'CentOS'],
+  [/^oracle linux\b/i,'Oracle Linux'], [/^amazon linux\b/i,'Amazon Linux'],
+  [/^linux mint\b/i,'Linux Mint'], [/^arch linux\b/i,'Arch Linux'], [/^suse\b/i,'SUSE Linux']
+];
+export function linuxDistribution(osName) {
+  return distributions.find(([pattern])=>pattern.test(osName ?? ''))?.[1] ?? 'Unknown';
+}
+
+export function hostDistribution(family, osName) {
+  if (family==='Linux') return linuxDistribution(osName);
+  return family==='Windows' && /^Microsoft Windows\b|^Windows\b/i.test(osName ?? '')
+    ? osName.replace(/^Microsoft\s+/i,'').trim() : 'Unknown';
+}
+
+// Use the newest named report from the host's OS family, independent of the selected patch channel.
+export const distributionReport = `SELECT json_extract(d.payload,'$.system.os') FROM runner_inventory d
+  WHERE d.host=h.host AND ((h.os='Linux' AND d.channel='linux') OR
+    (h.os='Windows' AND d.channel IN ('windows-update','winget')))
+    AND length(trim(json_extract(d.payload,'$.system.os')))>0
+  ORDER BY d.received DESC, d.channel LIMIT 1`;
+
 export function inventories(db, listHosts, now, registeredRunners) {
   const summary = db.prepare(`SELECT i.host,i.channel,i.received,i.update_state,i.total,
     json_extract(i.payload,'$.system.os') AS os, json_extract(i.payload,'$.system.version') AS version,
@@ -79,6 +103,11 @@ export function inventories(db, listHosts, now, registeredRunners) {
       AND q.state IN (${inventoryChangingStates}) AND q.finished > i.received) AS after_patch
     FROM runner_inventory i LEFT JOIN (${registeredRunners}) r ON r.host=i.host AND r.channel=i.channel
     ORDER BY i.received DESC`);
+  const distributionName = db.prepare(`SELECT (${distributionReport}) AS name
+    FROM (SELECT ? AS host, ? AS os) h`);
+  const distributionByHost = () => new Map(listHosts().map(host=>[
+    host.id,hostDistribution(host.os,distributionName.get(host.id,host.os).name)
+  ]));
   const registrations = db.prepare(registeredRunners);
   const get = db.prepare('SELECT host,channel,received,payload,scan_requested FROM runner_inventory WHERE host=? ORDER BY received DESC,channel');
   const last = db.prepare('SELECT received,update_state,scan_requested FROM runner_inventory WHERE host=? AND channel=?');
@@ -106,8 +135,10 @@ export function inventories(db, listHosts, now, registeredRunners) {
       const boot = snapshot.system.boot;
       if (boot > 0 && boot <= time) saveBoot.run(runner.host,boot);
     },
+    distributionByHost,
     list() {
-      const hosts = listHosts().map(({id,name,os,site,env,group})=>({id,name,os,site,env,group}));
+      const distros = distributionByHost();
+      const hosts = listHosts().map(({id,name,os,site,env,group})=>({id,name,os,site,env,group,distribution:distros.get(id) ?? 'Unknown'}));
       const {details,serverTime} = this.dashboard({rollout:true});
       const coverage = Object.fromEntries(details.map(row=>[row.id,{status:row.status,issues:row.inventoryIssues}]));
       return { hosts, coverage, snapshots:summary.all().map(({host,channel,received,update_state,total,active,after_patch})=>({host,channel,received,update_state,total,active,after_patch})), serverTime };
@@ -162,6 +193,7 @@ export function inventories(db, listHosts, now, registeredRunners) {
               })[row.update_state] ?? 'Incomplete scan'}];
             }),
             reportedOsVersion:active.find(row=>row.version)?.version ?? '',
+            reportedOsName:active.find(row=>row.version)?.os ?? info?.os ?? '',
             cleanScans:Object.fromEntries(fresh.filter(row=>row.update_state==='ok' && row.total===0).map(row=>[row.channel,row.received])),
             scanFailed:active.some(row=>serverTime-row.received <= 12*3600000 && ['error','unsupported'].includes(row.update_state)),
           } : {}) });

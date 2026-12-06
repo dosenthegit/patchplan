@@ -287,7 +287,12 @@ function rolloutFor(host) {
 
 function reportedOsVersion(host) {
   const snapshot = liveRollout.get(host.id);
-  return !demo && snapshot?.os===host.os ? snapshot.reportedOsVersion || '' : '';
+  if (demo || snapshot?.os!==host.os) return '';
+  const name = snapshot.reportedOsName?.trim();
+  const version = snapshot.reportedOsVersion?.trim();
+  if (!name) return version || '';
+  if (!version || name.includes(version)) return name;
+  return name+' '+version;
 }
 const displayedOsVersion = host => reportedOsVersion(host) || host.osVersion;
 

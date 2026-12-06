@@ -148,6 +148,9 @@ function planForm(plan, rebootHost = null) {
     field('Recurrence',combo('repeat',Object.entries(recurrence),plan?.repeat))+
     field('Start window (minutes)','<input type="number" name="window" min="5" max="720" value="'+(plan?.window_minutes??60)+'" required>')+
     field('Maximum concurrent hosts','<input type="number" name="parallel" min="1" max="100" value="'+(plan?.parallel??1)+'" required>')+
+    '<div id="schedule-distribution">'+field('Distribution',combo('distribution',[
+      ['','All distributions'],...unique(available.map(h=>h.distribution).filter(Boolean)).map(value=>[value,value])
+    ]))+'</div>'+
     field('Targets',combo('scope',[['selected','Selected hosts'],['group','Host group']]),true)+'</div>'+
     '<div id="group-picker" class="schedule-selects" hidden>'+
     field('Host group',combo('group',[['','Select group'],...unique(available.map(h=>h.group)).map(v=>[v,v])]))+
@@ -161,7 +164,7 @@ function planForm(plan, rebootHost = null) {
     '<label id="reboot-confirm" class="field schedule-warning" hidden><span><input type="checkbox" name="confirmReboot"> Allow the selected hosts to restart</span></label>',
     'Save schedule',async form=>{
       await api(plan?'/edit':'/plans',{id:plan?.id,revision:plan?.revision,reschedule:form.has('reschedule'),name:val(form,'name'),action:val(form,'action'),wall:val(form,'wall'),repeat:val(form,'repeat'),window:Number(val(form,'window')),
-        parallel:Number(val(form,'parallel')),scope:val(form,'scope'),group:val(form,'group'),site:val(form,'site'),env:val(form,'env'),
+        parallel:Number(val(form,'parallel')),scope:val(form,'scope'),distribution:val(form,'distribution'),group:val(form,'group'),site:val(form,'site'),env:val(form,'env'),
         packages:['reboot','trivy'].includes(val(form,'action'))?'':val(form,'packages'),all:form.has('all'),confirmReboot:form.has('confirmReboot'),targets:form.getAll('target')});
       dialog.close();
       await refresh();
@@ -182,7 +185,13 @@ function buildPicker(initialTargets) {
   const action=form.elements.action.value, groupMode=form.elements.scope.value==='group';
   const search=$('#schedule-search').value.toLowerCase().trim();
   const prior=new Set(initialTargets ?? [...form.querySelectorAll('[name="target"]:checked')].map(t=>t.value));
-  const eligible=info.inventory.filter(h=>matches(h,action));
+  const distribution = form.elements.distribution;
+  distribution.required = false;
+  const previous = distribution.value;
+  const choices = unique(info.inventory.filter(host=>matches(host,action)).map(host=>host.distribution).filter(Boolean));
+  distribution.innerHTML=options([['','All distributions'],...choices.map(value=>[value,value])],previous);
+  distribution.value=choices.includes(previous)?previous:'';
+  const eligible=info.inventory.filter(h=>matches(h,action) && (!distribution.value || h.distribution===distribution.value));
   $('#group-picker').hidden=!groupMode;
   $('#host-picker').hidden=groupMode;
   $('#package-fields').hidden=['reboot','trivy'].includes(action);
@@ -200,7 +209,7 @@ function updateCount() {
   if (!form?.elements.action) return;
   const action=form.elements.action.value;
   const found=form.elements.scope.value==='group'
-    ? info.inventory.filter(h=>matches(h,action)&&h.group===form.elements.group.value&&(!form.elements.site.value||h.site===form.elements.site.value)&&(!form.elements.env.value||h.env===form.elements.env.value))
+    ? info.inventory.filter(h=>matches(h,action)&&(!form.elements.distribution.value||h.distribution===form.elements.distribution.value)&&h.group===form.elements.group.value&&(!form.elements.site.value||h.site===form.elements.site.value)&&(!form.elements.env.value||h.env===form.elements.env.value))
     : [...form.querySelectorAll('[name="target"]:checked')].map(t=>hostsById.get(t.value));
   let missing=0, neverSeen=0, stale=0;
   for (const host of found) {
@@ -238,7 +247,7 @@ $('#create').addEventListener('click',()=>planForm());
 dialog.addEventListener('input',event=>{if(event.target.id==='schedule-search') buildPicker();});
 dialog.addEventListener('change',event=>{
   const target=event.target;
-  if (['action','scope'].includes(target.name)) buildPicker();
+  if (['action','scope','distribution'].includes(target.name)) buildPicker();
   if (target.name==='reschedule') updateStartFields(target.form);
   if (['target','group','site','env'].includes(target.name)) updateCount();
 });

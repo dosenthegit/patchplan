@@ -1,4 +1,4 @@
-import { inventoryChangingStates } from './inventory.mjs';
+import { inventoryChangingStates, distributionReport, hostDistribution } from './inventory.mjs';
 
 const text = (value, limit = 360) => typeof value === 'string' ? value.trim().slice(0,limit) : '';
 export const patchChannels = ['linux','windows-update','winget'];
@@ -11,7 +11,7 @@ export function isPatchPackage(channel, value) {
   return typeof value === 'string' && pattern?.test(value) === true;
 }
 
-const filters = ['os','site','env','host','group','channel'];
+const filters = ['os','site','env','host','group','channel','distribution'];
 const orders = {
   package:'display_name COLLATE NOCASE ASC, channel ASC, package ASC',
   hosts:'host_count DESC, display_name COLLATE NOCASE ASC, channel ASC, package ASC',
@@ -34,6 +34,7 @@ const base = registeredRunners => `
       EXISTS(SELECT 1 FROM (${registeredRunners}) a WHERE a.host=i.host AND a.channel=i.channel) AS registered
     FROM host_inventory h JOIN runner_inventory i ON i.host=h.host
     WHERE (:os='' OR h.os=:os) AND (:site='' OR h.site=:site) AND (:env='' OR h.env=:env)
+      AND (:distribution='' OR host_distribution(h.os,(${distributionReport}))=:distribution)
       AND (:host='' OR h.host=:host) AND (:group='' OR h.host_group=:group) AND (:channel='' OR i.channel=:channel)
   ), reported AS MATERIALIZED (
     SELECT s.host,s.host_name,s.os,s.site,s.env,s.host_group,s.channel,s.received,s.update_state,s.registered,s.needs_scan,
@@ -95,6 +96,7 @@ const asTargets = (rows, now) => {
 };
 
 export function patchManagement(db, registeredRunners, clock) {
+  db.function('host_distribution',{deterministic:true},hostDistribution);
   const cte = base(registeredRunners);
   const listBase = cte+`
     , grouped AS (
@@ -137,8 +139,8 @@ export function patchManagement(db, registeredRunners, clock) {
       return asTargets(details.all({...args(params),package:text(params.get('package')),
         security:params.get('security')==='1'?1:0,state:state(params)}),clock());
     },
-    selected(channel, packageId, hostIds) {
-      return asTargets(current.all({...blank,channel,package:packageId,selected:JSON.stringify(hostIds)}),clock());
+    selected(channel, packageId, hostIds, distribution = '') {
+      return asTargets(current.all({...blank,distribution,channel,package:packageId,selected:JSON.stringify(hostIds)}),clock());
     }
   };
 }

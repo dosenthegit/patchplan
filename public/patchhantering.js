@@ -5,7 +5,7 @@ import { id, isDemoMode } from './model.js';
 const e = value => String(value ?? '').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 const demo = isDemoMode();
 const channels = {linux:'Linux','windows-update':'Windows Update',winget:'WinGet'};
-const fields = [['os','Operating system'],['host','Host'],['group','Host group'],['site','Site'],['env','Environment'],['channel','Agent channel']];
+const fields = [['os','Operating system'],['distribution','Distribution'],['host','Host'],['group','Host group'],['site','Site'],['env','Environment'],['channel','Agent channel']];
 const format = new Intl.DateTimeFormat('en-GB',{dateStyle:'short',timeStyle:'short',timeZone});
 const display = value => e(value || '—');
 const options = rows => rows.map(([value,label])=>'<option value="'+e(value)+'">'+e(label)+'</option>').join('');
@@ -18,9 +18,9 @@ const title = (header,info) => '<div class="panel-head"><div><h2>'+e(header)+'</
 const table = (labels,rows) => '<div class="table-wrap"><table><thead><tr>'+labels.map(label=>'<th scope="col">'+e(label)+'</th>').join('')+
   '</tr></thead><tbody>'+rows+'</tbody></table></div>';
 
-let context, active, readCount = 0, targetRead = 0, searchTimer, request;
+let context, distributionHosts = [], active, readCount = 0, targetRead = 0, searchTimer, request;
 let page = 0;
-const filter = {q:'',os:'',host:'',group:'',site:'',env:'',channel:'',security:'',state:'',sort:'package'};
+const filter = {q:'',os:'',distribution:'',host:'',group:'',site:'',env:'',channel:'',security:'',state:'',sort:'package'};
 const initial = new URLSearchParams(location.search);
 filter.q = initial.get('q') ?? '';
 filter.host = initial.get('target') ?? '';
@@ -41,12 +41,14 @@ async function api(suffix, params, body) {
 
 function filterOptions(key, hosts) {
   if (key==='host') return [...hosts].sort((a,b)=>sortText(a.name,b.name)).map(h=>[h.id,[h.name,h.site,h.env].filter(Boolean).join(' · ')]);
+  if (key==='distribution') return [...new Set(hosts.map(host=>host.distribution).filter(Boolean))].sort(sortText).map(value=>[value,value]);
   if (key==='channel') return Object.entries(channels);
   return [...new Set(hosts.map(host=>host[key]).filter(Boolean))].sort(sortText).map(value=>[value,value]);
 }
 
 export function showPatchManagement(container, hosts) {
   context=container;
+  distributionHosts=hosts;
   container.innerHTML = '<section class="panel space-top">'+title('Reported patches','Browse package-manager update offers and other reported version differences.')+
     '<div class="filter-bar schedule-filters"><label class="search"><input id="patch-list-query" type="search" placeholder="Search by package or KB…" aria-label="Search patches"></label>'+
     '<div class="filter-controls">'+fields.map(([key,label])=>'<select aria-label="'+label+'" data-patch-filter="'+key+'">'+
@@ -64,7 +66,17 @@ export function showPatchManagement(container, hosts) {
       if (control.selectedIndex===-1) { control.selectedIndex=0; filter[control.dataset.patchFilter]=control.value; }
     }
   });
+  syncDistributionFilter();
   loadPatches();
+}
+
+function syncDistributionFilter() {
+  const control = $('[data-patch-filter="distribution"]');
+  const family = filter.os || (filter.channel==='linux' ? 'Linux' : filter.channel ? 'Windows' : '');
+  const choices = filterOptions('distribution',distributionHosts.filter(host=>!family || host.os===family));
+  if (!choices.some(([value])=>value===filter.distribution)) filter.distribution='';
+  control.innerHTML=options([['','Distribution'],...choices]);
+  control.value=filter.distribution;
 }
 
 export function refreshPatchRows() {
@@ -126,7 +138,7 @@ async function openTargets(patch, opener) {
     const {hosts} = await api('/hosts',{...currentFilter,package:patch.package,channel:patch.channel});
     if (attempt!==targetRead || !opener.isConnected) return;
     message.textContent='';
-    request={patch,hosts:new Map(hosts.map(host=>[host.host,host])),requestId:demo?null:id(),opener};
+    request={patch,distribution:currentFilter.distribution,hosts:new Map(hosts.map(host=>[host.host,host])),requestId:demo?null:id(),opener};
     const canSchedule = hosts.some(host=>host.selectable);
     const lines=hosts.map(host=>'<tr><td><input type="checkbox" name="patch-host" value="'+e(host.host)+'" '+
       'aria-label="'+e('Select '+[host.name,host.site,host.env].filter(Boolean).join(' · '))+'" '+(host.selectable?'':'disabled')+'></td>'+
@@ -173,7 +185,7 @@ document.addEventListener('input',event=>{
 document.addEventListener('change',event=>{
   const input=event.target;
   const key=input.dataset.patchFilter;
-  if (key) { filter[key]=input.type==='checkbox'?(input.checked?'1':''):input.value;page=0;clearTimeout(searchTimer);loadPatches(); }
+  if (key) { filter[key]=input.type==='checkbox'?(input.checked?'1':''):input.value;page=0;syncDistributionFilter();clearTimeout(searchTimer);loadPatches(); }
   if (dialog.contains(input) && input.name==='patch-host') summarizeSelection();
   if (dialog.contains(input) && input.name==='when') {
     const scheduled=input.value==='scheduled';
@@ -205,7 +217,7 @@ dialog.addEventListener('submit',async event=>{
   const targetHosts=selected().map(field=>task.hosts.get(field.value)).filter(Boolean);
   if (!targetHosts.length) return;
   const body={
-    channel:task.patch.channel,package:task.patch.package,requestId:task.requestId,
+    channel:task.patch.channel,distribution:task.distribution,package:task.patch.package,requestId:task.requestId,
     when:form.get('when'),wall:form.get('wall')||'',parallel:Number(form.get('parallel')),
     selected:targetHosts.map(host=>({host:host.host,version:host.version}))
   };
