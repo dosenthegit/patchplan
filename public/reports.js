@@ -7,7 +7,7 @@ const $ = selector => document.querySelector(selector);
 const e = value => String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[char]);
 const date = new Intl.DateTimeFormat('en-GB',{dateStyle:'medium',timeStyle:'short',timeZone});
 const time = value=>value?date.format(value):'—';
-const scopes = {os:'Operating system',site:'Site',env:'Environment',group:'Host group'};
+const scopes = {os:'Operating system',site:'Site',env:'Environment',group:'Host group',distribution:'Distribution'};
 const types = {patch:'Patch compliance',vulnerabilities:'Vulnerabilities (Linux)',winget:'WinGet'};
 const cadence = {manual:'Manual only',once:'One time',daily:'Daily',weekly:'Weekly'};
 const states = {sending:['Sending','blue'],sent:['Accepted by SMTP','green'],partial:['Partially accepted','amber'],
@@ -82,20 +82,33 @@ function open(title,description,body,button,handler) {
   dialog.showModal();
   syncReportFields();
 }
+function distributionChoices(os) {
+  const values = data.options.distributions ?? {};
+  return os ? values[os] ?? [] : [...new Set(Object.values(values).flat())].sort((a,b)=>a.localeCompare(b,'en'));
+}
 function reportFields(report) {
   const filters = Object.entries(scopes).map(([key,label])=>{
-    const values=[...new Set([...data.options[key],report.scope[key]].filter(Boolean))];
+    const os=report.kind==='winget'?'Windows':report.kind==='vulnerabilities'?'Linux':report.scope.os;
+    const choices=key==='distribution' ? distributionChoices(os) : data.options[key] ?? [];
+    const values=[...new Set([...choices,report.scope[key]].filter(Boolean))];
     return field(label,select(key,[['All',''],...values.map(v=>[v,v])],report.scope[key]||''));
   }).join('');
   return field('Report name','<input name="name" required maxlength="120" value="'+e(report.name)+'">',true)+field('Report type',select('kind',Object.entries(types).map(([id,label])=>[label,id]),report.kind || 'patch'))+filters+
     field('Issue history (days)','<input type="number" min="1" max="365" required name="days" value="'+report.days+'">');
 }
-function syncReportFields() {
+function syncReportFields(resetDistribution = false) {
   const fields=dialog.querySelector('form').elements;
   if (!fields.kind) return;
   const vulnerability=fields.kind.value==='vulnerabilities';
   fields.days.closest('label').hidden=vulnerability;
   fields.os.closest('label').hidden=vulnerability || fields.kind.value==='winget';
+  if (resetDistribution) {
+    const os=vulnerability?'Linux':fields.kind.value==='winget'?'Windows':fields.os.value;
+    const choices=distributionChoices(os);
+    const previous=fields.distribution.value;
+    fields.distribution.replaceChildren(new Option('All',''),...choices.map(value=>new Option(value,value)));
+    fields.distribution.value=choices.includes(previous)?previous:'';
+  }
 }
 function selectedScope(form) {
   return Object.fromEntries(Object.keys(scopes).map(key=>[key,key==='os' && form.get('kind')==='vulnerabilities'?'Linux':
@@ -143,7 +156,7 @@ function deliveryFields() {
 }
 $('#new-report').addEventListener('click',()=>edit());
 $('#reload').addEventListener('click',()=>refresh().catch(error=>message(error.message)));
-dialog.addEventListener('change',event=>{if(event.target.name==='kind') syncReportFields(); if(event.target.name==='cadence') deliveryFields();});
+dialog.addEventListener('change',event=>{if(['kind','os'].includes(event.target.name)) syncReportFields(true); if(event.target.name==='cadence') deliveryFields();});
 dialog.addEventListener('click',event=>{if(event.target.closest('[data-close]')&&!dialog.querySelector('[type=submit]').disabled)dialog.close();});
 dialog.addEventListener('cancel',event=>{if(dialog.querySelector('[type=submit]').disabled)event.preventDefault();});
 dialog.addEventListener('submit',async event=>{

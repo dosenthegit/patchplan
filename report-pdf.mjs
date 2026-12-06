@@ -9,7 +9,7 @@ const slate = rgb(.27,.34,.41);
 const pale = rgb(.93,.96,.96);
 
 const stamp = value => value ? new Intl.DateTimeFormat('en-GB',{ dateStyle:'medium',timeStyle:'short',timeZone }).format(value) : 'Unavailable';
-const scopeLabel = { os:'OS',site:'Site',env:'Environment',group:'Host group' };
+const scopeLabel = { os:'OS',site:'Site',env:'Environment',group:'Host group',distribution:'Distribution' };
 const channelLabel = { linux:'Linux packages','windows-update':'Windows Update',winget:'WinGet',reboot:'Restart' };
 const outcomeLabel = {failed:'Failed',action:'Action required',unknown:'Unconfirmed result',missed:'Missed start window'};
 

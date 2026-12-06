@@ -147,6 +147,7 @@ export function inventories(db, listHosts, now, registeredRunners) {
       const serverTime = now();
       const byHost = Map.groupBy(summary.all(), row => row.host);
       const registered = Map.groupBy(registrations.all(), row => row.host);
+      const distros = report ? distributionByHost() : null;
       const systems = new Map();
       const details = [];
       const stats = { total:0, pending:0, clear:0, unknown:0, offers:0, awaitingScan:0 };
@@ -180,7 +181,7 @@ export function inventories(db, listHosts, now, registeredRunners) {
         if (awaitingScan) stats.awaitingScan++;
         stats[status]++;
         if (report || rollout) details.push({ id:host.id, name:host.name, os:host.os, osName:name, version,
-          site:host.site, env:host.env, group:host.group, status, offers, awaitingScan, received:active[0]?.received,
+          site:host.site, env:host.env, group:host.group, ...(distros ? {distribution:distros.get(host.id)} : {}), status, offers, awaitingScan, received:active[0]?.received,
           complete:current, channels:fresh.filter(row => ['ok','partial'].includes(row.update_state)).map(row=>row.channel),
           ...(rollout ? {
             inventoryIssues:[...expected].flatMap(channel=>{

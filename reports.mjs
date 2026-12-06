@@ -7,7 +7,7 @@ import { makeReportPdf } from './report-pdf.mjs';
 
 const day = 86_400_000;
 const detailsLimit = 500;
-const scopeFields = ['os','site','env','group'];
+const scopeFields = ['os','site','env','group','distribution'];
 const email = value => typeof value === 'string' && value.length <= 254 &&
   /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.[a-z0-9]{2,}$/i.test(value);
 const requireValue = (ok,message,status) => { if (!ok) throw new InputError(message,status); };
@@ -96,6 +96,7 @@ export function reports(db, readInventory, env = process.env, clock = Date.now, 
     const kind=body.kind ?? earlier?.kind ?? 'patch';
     requireValue(['patch','vulnerabilities','winget'].includes(kind),'Choose a valid report type.');
     if (kind==='winget') scope.os='Windows';
+    if (kind==='vulnerabilities') scope.os='Linux';
     const days=Number(body.days ?? 30);
     requireValue(Number.isInteger(days) && days>=1 && days<=365,'The issue history window must be 1–365 days.');
     const list=Array.isArray(body.recipients)?body.recipients:[];
@@ -227,7 +228,13 @@ export function reports(db, readInventory, env = process.env, clock = Date.now, 
   }
 
   function options() {
-    return Object.fromEntries(scopeFields.map(key=>[key,readOptions(key).sort((a,b)=>a.localeCompare(b,'en',{numeric:true}))]));
+    const hosts=readInventory().details;
+    const sort = (a,b)=>a.localeCompare(b,'en',{numeric:true});
+    const result=Object.fromEntries(scopeFields.filter(key=>key!=='distribution').map(key=>[key,readOptions(key).sort(sort)]));
+    result.distributions=Object.fromEntries(['Linux','Windows'].map(os=>[os,
+      [...new Set(hosts.filter(host=>host.os===os).map(host=>host.distribution).filter(Boolean))].sort(sort)
+    ]));
+    return result;
   }
   function preview(params) {
     const report=values({kind:params.get('kind'),name:params.get('name') ?? 'Sample patch compliance report',days:params.get('days') ?? 30,
