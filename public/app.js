@@ -40,7 +40,7 @@ const tag = (label, tone = tones[label] ?? 'neutral') => '<span class="tag '+ton
 const btn = (label, action, glyph, kind = '') => '<button type="button" class="button '+kind+'" data-action="'+action+'">'+(glyph ? icon(glyph,17) : '')+esc(label)+'</button>';
 const navigation = [
   ['Overview','overview','grid'],['Host inventory','hosts','server'],['Agent status','agents','activity'],
-  ['Rollout guide','guide','clipboard'],['History','history','history']
+  ['Rollout Status','guide','clipboard'],['History','history','history']
 ];
 const views = new Set(navigation.map(([, route]) => route));
 const currentRoute = () => {
@@ -56,6 +56,7 @@ let toastTimer;
 const data = () => demo ? exampleData : liveData;
 const dashboards = { live:{}, demo:{} };
 const currentDashboard = () => dashboards[demo?'demo':'live'];
+let rolloutCheckedAt = 0, rolloutError = false;
 let hostRemovals = [], rebootRequired = new Set(), liveRollout = new Map();
 let securityInfo;
 let agentAutoUpdate = false;
@@ -119,8 +120,10 @@ async function refreshRollout() {
       const result = await response.json();
       rebootRequired = new Set(result.rebootRequired);
       liveRollout = new Map(result.statuses.map(status=>[status.host,status]));
-    }
-  } catch { /* Keep the last successfully loaded status. */ }
+      rolloutCheckedAt = Date.now();
+      rolloutError = false;
+    } else rolloutError = true;
+  } catch { rolloutError = true; }
 }
 async function load() {
   if (demo) { if (view === 'overview') await refreshDashboard(); return; }
@@ -138,6 +141,7 @@ async function load() {
   if (!demo && liveReady) await Promise.all([refreshSecurity(),refreshRemovals().catch(()=>{})]);
   if (!demo && liveReady && view === 'agents') await refreshContacts();
   if (!demo && liveReady && view === 'hosts') await refreshRollout();
+  if (!demo && liveReady && view === 'guide') await Promise.all([refreshRollout(),refreshContacts()]);
   render();
   if (!demo && liveReady && view === 'overview') await refreshDashboard();
 }
@@ -185,6 +189,7 @@ function go(route, preset = {}) {
   if (!demo && liveReady && route === 'hosts') {
     refreshRollout().then(()=>{ if (!demo && view === 'hosts') updateHostResults(); });
   }
+  if (!demo && liveReady && route === 'guide') refreshRolloutView();
   if ((demo || liveReady) && route === 'overview') refreshDashboard();
 }
 function header(title, text, actions = '') {
@@ -447,10 +452,50 @@ function agentTokenForm(host) {
     });
 }
 
+async function refreshRolloutView(background = false) {
+  await Promise.all([refreshRollout(),refreshContacts(background)]);
+  if (!demo && view==='guide' && (!background || canRefreshInBackground())) render();
+}
+
 function guideView() {
+  const title = header('Rollout Status','Review agent contact, patch inventory and maintenance evidence.',
+    demo ? '' : btn('Refresh','refresh-rollout','history'));
+  const hosts = data().hosts;
+  const notice = demo ? 'Demo mode · Sample host records.' :
+    rolloutError ? 'Could not refresh rollout status. Showing the last available evidence.' :
+    rolloutCheckedAt ? 'Last checked '+fmt(rolloutCheckedAt)+'.' : 'Loading rollout status…';
+  const checks = hosts.map(host=>{
+    const report = rolloutFor(host);
+    const channels = agentContacts?.get(host.id) ?? [];
+    const contactEvidence = demo || !agentContacts || !channels.length
+      ? contact(host).status+(contact(host).lastSeen?' · '+fmt(contact(host).lastSeen):'')
+      : channels.map(runner=>{
+        const state = runnerContact([runner],data().threshold);
+        return (channelName[runner.channel] ?? runner.channel)+' · '+state.status+
+          (state.lastSeen?' · '+fmt(state.lastSeen):'');
+      }).join(' / ');
+    const issues = (report.inventoryIssues ?? []).map(issue=>(channelName[issue.channel] ?? issue.channel)+' · '+issue.reason);
+    if (report.offers) issues.unshift(report.offers+' reported update offers'+(report.awaitingScan?' · awaiting a new scan':''));
+    return {host,report,contactEvidence,issues};
+  });
+  const verified = checks.filter(row=>row.report.state==='Verified').length;
+  const attention = checks.filter(row=>['Failed','Action required'].includes(row.report.state)).length;
+  const rows = checks.map(({host,report,contactEvidence,issues})=>'<tr><td><button type="button" class="text-btn" data-action="agent-host:'+esc(host.id)+'">'+esc(host.name)+'</button></td>'+
+    '<td>'+tag(report.state)+'</td><td>'+esc(contactEvidence)+'</td><td>'+esc(issues.join(' / ') || (report.verified?'Current inventory verified':'—'))+'</td>'+
+    '<td>'+esc(report.error || report.reason || host.evidence || '—')+'</td><td>'+fmt(report.verified)+'</td></tr>').join('');
+  return title+'<p class="scheduler-message" role="status">'+esc(notice)+'</p>'+
+    metrics([['Verified',verified,'Current agent and patch evidence','shield','green'],
+      ['Needs attention',attention,'Failed or action required','alert','amber'],
+      ['Awaiting verification',hosts.length-verified-attention,'Planned, in progress or unknown','clock','blue']])+
+    '<section class="panel space-top">'+panelTitle('Host checks','Status and evidence are derived from reports received by Patchplan.')+
+    (rows?'<div class="table-wrap"><table><thead><tr><th>Host</th><th>Status</th><th>Agent contact</th><th>Patch inventory</th><th>Evidence / next check</th><th>Verified</th></tr></thead><tbody>'+rows+'</tbody></table></div>':
+      emptyState('server','No hosts registered','Add hosts to see rollout evidence.'))+'</section>'+
+    '<details class="space-top"><summary>Manual rollout records</summary>'+manualRolloutRecords()+'</details>';
+}
+
+function manualRolloutRecords() {
   const d = data();
-  return header('Rollout guide','Complete checks and record evidence for each phase.')+
-    '<div class="guide-grid space-top">'+guide.map(({title,icon:glyph,note,tasks},i)=>{
+  return '<div class="guide-grid space-top">'+guide.map(({title,icon:glyph,note,tasks},i)=>{
       const count = tasks.filter((_,j)=>d.guide.includes(guideTaskKey(i,j))).length;
       return '<section class="panel guide-panel" id="phase-'+i+'"><div class="guide-title"><span class="metric-icon '+(count===tasks.length?'green':'blue')+'">'+icon(glyph,22)+'</span><div><h2>'+title+'</h2><p>'+note+'</p></div></div>'+
         '<div class="checklist">'+tasks.map((task,j)=>'<label><input type="checkbox" data-task="'+guideTaskKey(i,j)+'" '+(d.guide.includes(guideTaskKey(i,j))?'checked':'')+'><span>'+esc(task)+'</span></label>').join('')+'</div>'+
@@ -738,6 +783,7 @@ document.addEventListener('click', event => {
     'hosts-with-incomplete-inventory':()=>location.assign('/patches?view=hosts&status=incomplete'),
     'reload':()=>load(),
     'refresh-contacts':()=>updateContacts(),
+    'refresh-rollout':()=>refreshRolloutView(),
     'refresh-dashboard':()=>refreshDashboard(),
     'clear-filters':()=>{filters={};searchQuery='';hostPage=1;render();},
     'agent-filter':()=>go('agents',{agent:agents[Number(a)]}),
@@ -958,6 +1004,7 @@ startAutoRefresh(async ()=>{
   if (demo || !liveReady || busy) return;
   const route = view;
   if (route==='overview') return refreshDashboard(true);
+  if (route==='guide') return refreshRolloutView(true);
   if (route==='agents') await refreshContacts(true);
   else if (route==='hosts') await Promise.all([refreshRemovals(),refreshRollout()]);
   else return;

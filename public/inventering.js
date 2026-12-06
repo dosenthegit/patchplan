@@ -1,7 +1,7 @@
 import { timeZone } from '/workspace-timezone.js';
 import { canRefreshInBackground, startAutoRefresh } from './auto-refresh.js';
 import { isDemoMode } from './model.js';
-import { showPatchManagement, refreshPatchRows } from './patchhantering.js?v=2.0.61';
+import { showPatchManagement, refreshPatchRows } from './patchhantering.js?v=2.0.63';
 
 const $ = selector => document.querySelector(selector);
 const escape = value => String(value ?? '').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
@@ -103,9 +103,8 @@ function renderDetail() {
   const channels = snapshots.map(snap=>snap.channel);
   if (!channels.includes(channel)) channel=channels[0] ?? '';
   const shown = snapshots.find(snap=>snap.channel===channel);
-  const head = '<div class="actions"><a href="/patches?view=hosts" class="button" id="inventory-back">All hosts</a></div>';
   if (!shown) {
-    $('#inventory-content').innerHTML = head+panel(host.name,'No inventory received',empty(demo?'This sample host has no agent report.':'Updates and system details appear after the first scan. Update the agent if it is running an older version.'));
+    $('#inventory-content').innerHTML = panel(host.name,'No inventory received',empty(demo?'This sample host has no agent report.':'Updates and system details appear after the first scan. Update the agent if it is running an older version.'));
     return;
   }
   const system = shown.system;
@@ -124,7 +123,7 @@ function renderDetail() {
     return cells([display(repo.name),display(repo.kind),display(repo.address),display(repo.suite),display(repo.status),
       packages.length ? count(packages.length) : '—', button('View packages','open-repo',index)]);
   }).join('');
-  $('#inventory-content').innerHTML = head+panel(host.name,[host.os,host.site,host.env,host.group].filter(Boolean).join(' · '),
+  $('#inventory-content').innerHTML = panel(host.name,[host.os,host.site,host.env,host.group].filter(Boolean).join(' · '),
     '<div class="inventory-meta">'+channelControl+'<div><b>Last scan</b><p>'+rowTime(shown)+'</p></div>'+
     (!demo && info.canRequestScan && info.rebootRequired ?
       '<a class="button reboot-warning" href="/schedules?reboot='+encodeURIComponent(host.id)+'">Reboot host</a>' : '')+
@@ -294,6 +293,7 @@ async function load(background = false) {
     if (loadId!==current || background && !canRefreshInBackground()) return;
     info=body;
     const currentTab = activeHost || showHosts ? '#package-host-view' : '#patch-view';
+    $('#package-host-view').textContent = activeHost ? 'Return to all hosts and packages' : 'Hosts and installed packages';
     for (const selector of ['#patch-view','#package-host-view']) {
       const link=$(selector);
       link.classList.toggle('primary',selector===currentTab);
@@ -347,7 +347,7 @@ document.addEventListener('click',event=>{
     localStorage.setItem('patchplan-mode','live');
     location.assign('/patches');
   }
-  if (control.id==='inventory-back' || control.dataset.open) {
+  if ((control.id==='package-host-view' && activeHost) || control.dataset.open) {
     if (event.ctrlKey||event.metaKey||event.shiftKey||event.altKey) return;
     event.preventDefault();
     go(control.dataset.open ?? '');

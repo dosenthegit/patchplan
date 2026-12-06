@@ -171,6 +171,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
       }
       const status = (state,reason,verified=null) => ({
         host:scan.id,os:scan.os,state,reason,verified,reportedOsVersion:scan.reportedOsVersion,
+        offers:scan.offers,awaitingScan:scan.awaitingScan,inventoryIssues:scan.inventoryIssues,
         error:state==='Verified' ? '' : [
           reason,
           reportedError && reportedError !== reason ? reportedError : '',

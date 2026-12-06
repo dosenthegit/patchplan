@@ -18,7 +18,7 @@ import tempfile
 import time
 from urllib import error, parse, request
 
-AGENT_VERSION = "2.0.61"
+AGENT_VERSION = "2.0.63"
 CONFIG = Path("/etc/patchplan-agent/runner.json")
 TRIVY_MANAGED = CONFIG.with_name("manage-trivy")
 STATE = Path("/var/lib/patchplan-agent")
