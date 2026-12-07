@@ -1,4 +1,4 @@
-import { X509Certificate } from 'node:crypto';
+import { randomUUID, X509Certificate } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
@@ -31,22 +31,25 @@ export function decodePackageEvidence(encoded) {
 export function makeSbom(evidence) {
   if (!Object.hasOwn(packageTypes,evidence.distro) || !evidence.release || !evidence.arch) return null;
   const [family,type] = packageTypes[evidence.distro];
-  const components = evidence.packages.map(([name,version,arch,source,sourceVersion,sourceRelease,sourceEpoch],index)=>{
+  const components = evidence.packages.map(([name,version,arch,source,sourceVersion,sourceRelease,sourceEpoch])=>{
     const epochVersion = /^(\d+):(.+)$/.exec(version);
     const qualifiers = new URLSearchParams({arch,distro:family+'-'+evidence.release});
     if (epochVersion && epochVersion[1]!=='0') qualifiers.set('epoch',epochVersion[1]);
     const packageVersion = epochVersion?.[2] ?? version;
     const purl = 'pkg:'+type+'/'+encodeURIComponent(family)+'/'+encodeURIComponent(name)+'@'+encodeURIComponent(packageVersion)+'?'+qualifiers;
-    return {type:'library','bom-ref':'pkg-'+index,name,version,purl,
-      properties:[property('PkgID',purl),property('PkgType',family),
+    return {type:'library','bom-ref':purl,name,version,purl,
+      properties:[property('PkgID',name+'@'+version),property('PkgType',family),
         ...[['SrcName',source],['SrcVersion',sourceVersion],['SrcRelease',sourceRelease],['SrcEpoch',sourceEpoch]]
           .filter(([,value])=>value).map(([key,value])=>property(key,value))]};
   });
-  return {bomFormat:'CycloneDX',specVersion:'1.5',version:1,
-    metadata:{component:{type:'application',name:'Patchplan host package inventory','bom-ref':'host'}},
+  const rootRef=randomUUID();
+  return {$schema:'http://cyclonedx.org/schema/bom-1.5.schema.json',bomFormat:'CycloneDX',specVersion:'1.5',
+    serialNumber:'urn:uuid:'+randomUUID(),version:1,
+    metadata:{timestamp:new Date().toISOString(),component:{type:'application',name:'Patchplan host package inventory',
+      'bom-ref':rootRef,properties:[property('SchemaVersion','2')]}},
     components:[{type:'operating-system',name:family,version:evidence.release,'bom-ref':'os',
       properties:[property('Class','os-pkgs'),property('Type',family)]},...components],
-    dependencies:[{ref:'host',dependsOn:['os']},{ref:'os',dependsOn:components.map(item=>item['bom-ref'])}]};
+    dependencies:[{ref:rootRef,dependsOn:['os']},{ref:'os',dependsOn:components.map(item=>item['bom-ref'])}]};
 }
 
 async function scannerCA(directory, publicCA, extraCA) {
