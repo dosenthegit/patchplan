@@ -66,7 +66,8 @@ export function decodePackageEvidence(encoded) {
     }
     if (evidence.runningKernel!==undefined && !field(evidence.runningKernel,160)) throw new Error();
     if (evidence.container!==undefined && !['','lxc','docker','podman','container'].includes(evidence.container)) throw new Error();
-    return {runningKernel:evidence.runningKernel,container:evidence.container ?? '',distro:evidence.distro,release:evidence.release,arch:evidence.arch,state:evidence.state,packages:evidence.packages};
+    return {runningKernel:evidence.runningKernel,...(evidence.container ? {container:evidence.container} : {}),
+      distro:evidence.distro,release:evidence.release,arch:evidence.arch,state:evidence.state,packages:evidence.packages};
   } catch { throw new InputError('Invalid or oversized OS package inventory.'); }
 }
 
