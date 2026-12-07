@@ -137,6 +137,24 @@ export function reports(db, readInventory, env = process.env, clock = Date.now, 
         WHEN 'MEDIUM' THEN 2 WHEN 'LOW' THEN 3 ELSE 4 END,s.host,json_extract(j.value,'$.id'),j.key LIMIT ?`).all(ids,detailsLimit);
       return makeReportPdf(report,inventory,null,null,null,{hosts,scans,findings});
     }
+    const hostIds=JSON.stringify(inventory.details.map(h=>h.id));
+    inventory.aging=query(`SELECT host,channel,package,version,first_seen,resolved,security,count(*) OVER() AS total FROM offer_history
+      WHERE host IN (SELECT value FROM json_each(?)) AND (?=0 OR channel='winget')
+      AND (resolved IS NULL OR resolved>=?) ORDER BY resolved IS NOT NULL,security DESC,first_seen LIMIT ?`)
+      .all(hostIds,Number(winget),inventory.serverTime-report.days*day,detailsLimit);
+    const groups=JSON.stringify(inventory.details.map(h=>({group:h.group,os:h.os})));
+    inventory.exceptions=query(`SELECT e.* FROM patch_exception e WHERE expires>? AND (?=0 OR channel='winget')
+      AND EXISTS(SELECT 1 FROM json_each(?) h WHERE h.value->>'group'=e.host_group AND
+        (h.value->>'os'='Windows')=(e.channel IN ('winget','windows-update'))) ORDER BY expires`)
+      .all(inventory.serverTime,Number(winget),groups);
+    inventory.criticalOverdue=winget?[]:query(`WITH findings AS MATERIALIZED (
+      SELECT DISTINCT s.host,j.value->>'package' AS pkg,j.value->>'installed' AS installed
+      FROM trivy_scan s,json_each(s.result,'$.findings') j WHERE s.host IN (SELECT value FROM json_each(?))
+      AND s.result->>'status' IN ('partial','completed') AND j.value->>'severity'='CRITICAL')
+      SELECT o.host,o.package,o.first_seen,count(*) OVER() AS total FROM offer_history o
+      WHERE o.resolved IS NULL AND o.channel='linux' AND o.first_seen<? AND o.installed<>''
+      AND EXISTS(SELECT 1 FROM findings f WHERE f.host=o.host AND f.pkg=o.package AND f.installed=o.installed)
+      ORDER BY o.first_seen LIMIT ?`).all(hostIds,inventory.serverTime-14*day,detailsLimit);
     const relevant=inventory.details.filter(h=>h.status==='pending').map(({id,channels})=>({id,channels}));
     const pendingRows=packages.all(JSON.stringify(relevant),detailsLimit);
     const versionRows=winget?[]:differences.all(JSON.stringify(inventory.details.map(({id,channels})=>({id,channels}))),detailsLimit);

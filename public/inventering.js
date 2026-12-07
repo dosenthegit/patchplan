@@ -1,7 +1,7 @@
 import { timeZone } from '/workspace-timezone.js';
 import { canRefreshInBackground, startAutoRefresh } from './auto-refresh.js';
 import { isDemoMode } from './model.js';
-import { showPatchManagement, refreshPatchRows } from './patchhantering.js?v=2.0.67';
+import { showPatchManagement, refreshPatchRows } from './patchhantering.js?v=2.0.68';
 
 const $ = selector => document.querySelector(selector);
 const escape = value => String(value ?? '').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
@@ -73,7 +73,7 @@ function renderHostRows(byHost = Map.groupBy(info.snapshots,s=>s.host), serverTi
     const snapshots = byHost.get(host.id) ?? [];
     const state = inventoryState(snapshots,serverTime);
     const hasUpdates = snapshots.some(scan=>['ok','partial'].includes(scan.update_state) && scan.total>0 && scan.active!==0 && scan.after_patch!==0 && !stale(scan.received,scan.update_state,serverTime));
-    const matchStatus = filter.state==='Incomplete inventory' ? info.coverage?.[host.id]?.status==='unknown' :
+    const matchStatus = filter.state==='Incomplete inventory' ? info.coverage?.[host.id]?.complete===false :
       filter.state==='Updates available' ? hasUpdates : filter.state===state;
     return (!filter.state||matchStatus)&&['os','distribution','site','env','group'].every(key=>!filter[key]||filter[key]===host[key])&&
       (!search||[host.name,host.site,host.env,host.group].join(' ').toLocaleLowerCase('en').includes(search));
@@ -318,20 +318,27 @@ document.addEventListener('click',event=>{
   const control=event.target.closest('button,a');
   if (!control||control.disabled) return;
   if (control.dataset.action==='install-all') {
-    const host=info.host, selectedChannel=control.value;
-    if (installingAll || !confirm('Queue all available '+channelName[selectedChannel]+' updates for '+host.name+'?')) return;
-    installingAll=true;
-    control.disabled=true;
-    fetch('/api/schedule/install-all',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({host:host.id,channel:selectedChannel,confirmed:true})}).then(async response=>{
-      if (!response.ok) throw new Error((await response.json()).message || 'Could not queue updates.');
-      location.assign('/schedules');
-    }).catch(error=>{
-      installingAll=false;
-      const button=$('[data-action="install-all"]');
-      if (button) button.disabled=false;
-      $('#inventory-alert').textContent=error.message;
-    });
+    if (installingAll) return;
+    const host=info.host, modal=$('#install-dialog'), channels=info.channels ?? [];
+    modal.innerHTML='<form><header class="dialog-head"><h2>Install updates · '+escape(host.name)+'</h2></header><div class="dialog-body">'+
+      channels.map(c=>'<label class="picker-row"><input type="checkbox" name="channel" value="'+escape(c.id)+'" '+(c.current && c.offers?'checked':'disabled')+'>'+escape(channelName[c.id])+' · '+(c.current?count(c.offers)+' updates':'Current complete scan required')+'</label>').join('')+
+      '<p class="form-error" role="alert"></p></div><footer><button type="button" class="button">Cancel</button><button class="button primary">Queue updates</button></footer></form>';
+    const form=modal.querySelector('form'), requestId=crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+    form.querySelector('[type=button]').onclick=()=>modal.close();
+    form.onsubmit=async event=>{
+      event.preventDefault();
+      const selected=new FormData(form).getAll('channel');
+      if (!selected.length || installingAll) return;
+      installingAll=true; form.inert=true;
+      try {
+        const response=await fetch('/api/schedule/install-all',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({host:host.id,channels:selected,confirmed:true,requestId})});
+        if (!response.ok) throw new Error((await response.json()).message);
+        location.assign('/schedules');
+      } catch(error) {form.querySelector('[role=alert]').textContent=error.message;}
+      finally {installingAll=false; form.inert=false;}
+    };
+    modal.showModal();
   }
   if (control.dataset.action==='request-scan') {
     const host=activeHost, selectedChannel=control.value;

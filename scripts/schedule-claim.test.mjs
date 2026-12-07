@@ -564,7 +564,7 @@ test('Trivy queues independently, authenticates the Linux host and records daily
   scan(linux,{inventory,trivyAvailable:true});
   assert.equal(info().hosts[0].available,true);
   assert.equal(scan(linux,{trivyAvailable:true}).trivyDue,undefined);
-  f.api('schedule/vulnerabilities',{host:'linux',action:'schedule',hours:24});
+  f.api('schedule/vulnerabilities',{host:'linux',action:'scan'});
   f.plan('reboot',['linux']);
   f.advance(minute);
   const patchJob=scan(linux,{trivyAvailable:true,reserveJob:true});
@@ -582,7 +582,7 @@ test('Trivy queues independently, authenticates the Linux host and records daily
   const report={status:'completed',total:1,findings:[{id:'CVE-EXAMPLE',package:'curl',installed:'1',fixed:'2',severity:'HIGH'}]};
   assert.equal(scan(linux,{trivy:{action:'report',id,report}}).accepted,true);
   assert.equal(info().report.findings[0].package,'curl');
-  assert.equal(info().hosts[0].next,f.time()+24*60*minute);
+  assert.equal(info().hosts[0].next,null);
 });
 
 test('central Trivy accepts package evidence and completes a queued scan after a server restart',t=>{
@@ -688,4 +688,85 @@ test('scheduled Trivy scans enforce Linux scope, concurrency and central complet
   restarted.tick();
   const run=f.db.prepare('SELECT id FROM schedule_run WHERE plan_id=?').get(plan);
   assert.deepEqual(f.results(run.id).map(r=>r.state),['scanned','failed']);
+});
+
+test('partial Windows coverage can have offers and host installs are atomic and retryable',t=>{
+  const f=setup(t), token=f.register('one','windows-update'), winget=f.register('one','winget');
+  const snapshot={system:{},updateState:'ok',repoState:'ok',repos:[],updates:[{id:'KB123456',candidate:'2'}]};
+  f.poll(token,{inventory:snapshot});
+  const overview=f.api('schedule/overview');
+  assert.equal(overview.stats.pending,1);
+  assert.equal(overview.stats.incomplete,2);
+  assert.equal(f.api('schedule/inventory').coverage.one.complete,false);
+  const body={host:'one',channels:['windows-update','winget'],confirmed:true,requestId:'host-update-request-1'};
+  assert.throws(()=>f.api('schedule/install-all',body),/channel changed/);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM schedule_plan').get().n,0);
+  f.poll(winget,{inventory:{...snapshot,updates:[{id:'Example.App'}]}});
+  const result=f.api('schedule/install-all',body);
+  assert.equal(result.ids.length,2);
+  assert.deepEqual(f.api('schedule/install-all',body),result);
+});
+
+test('pilot rollout waits for a new complete channel report and pauses on failure',t=>{
+  for (const fail of [true,false]) {
+    const f=setup(t), pilot=f.register('one','windows-update'), production=f.register('two','windows-update');
+    const payload={name:'Pilot rollout',action:'windows-update',targets:['one','two'],pilots:['one'],window:60,parallel:2,
+      wall:wallTime(f.time()+minute),repeat:'daily',scope:'selected',all:true};
+    f.api('schedule/plans',payload);
+    f.advance(minute);
+    assert.equal(f.poll(production),null);
+    const job=f.poll(pilot);
+    assert.ok(job && f.claim(pilot,job));
+    f.api('runner/report',{id:job.id,state:fail?'failed':'installed',message:'Test outcome'},pilot);
+    assert.equal(f.poll(production),null);
+    f.advance(minute);
+    f.poll(pilot,{inventory:{system:{},repos:[],updateState:'ok',repoState:'ok',total:0,updates:[]}});
+    assert.equal(Boolean(f.poll(production)),!fail);
+    assert.equal(f.api('schedule').runs[0].gateState,fail?'paused':'released');
+    if (fail) assert.equal(f.api('schedule').plans[0].next_due,null);
+  }
+});
+
+test('dynamic group membership is resolved at execution and run history keeps the original targets',t=>{
+  const f=setup(t), plan=f.api('schedule/plans',{name:'Dynamic',action:'winget',group:'QA',site:'QA',env:'Test',
+    dynamic:true,scope:'group',window:30,parallel:1,wall:wallTime(f.time()+minute),repeat:'daily',all:true});
+  const workspace=JSON.parse(f.db.prepare('SELECT payload FROM rollout_workspace').get().payload);
+  workspace.hosts[0].group='Pilot';
+  const save=()=>f.db.prepare('UPDATE rollout_workspace SET payload=?').run(JSON.stringify(workspace));
+  save();
+  assert.deepEqual(f.api('schedule/targets',null,null,{id:plan.id}).targets.map(h=>h.id),['two']);
+  f.advance(minute);
+  const run=f.api('schedule').runs[0];
+  workspace.hosts[0].group='QA'; save();
+  assert.deepEqual(f.results(run.id).map(h=>h.host),['two']);
+});
+
+test('offers survive partial inventories and exceptions require capable agents',t=>{
+  const f=setup(t), token=f.register('one','winget');
+  const scan=(updates,updateState)=>f.poll(token,{inventory:{system:{},repos:[],repoState:'ok',updates,updateState}});
+  scan([{id:'Example.App',candidate:'2'}],'ok');
+  f.advance(minute);
+  scan([],'partial');
+  assert.equal(f.db.prepare('SELECT resolved FROM offer_history').get().resolved,null);
+  scan([],'ok');
+  assert.equal(f.db.prepare('SELECT resolved FROM offer_history').get().resolved,f.time());
+  f.api('schedule/exceptions',{channel:'winget',package:'Example.App',group:'QA',reason:'Pilot regression',expires:f.time()+60*minute});
+  f.plan('winget');f.advance(minute);
+  assert.equal(f.poll(token),null);
+  f.plan('winget');f.advance(minute);
+  assert.deepEqual(f.poll(token,{reserveJob:true,packageExceptions:true}).excluded,['Example.App']);
+});
+
+test('existing Trivy intervals migrate once and retain their next due time',t=>{
+  const f=setup(t);
+  const workspace=JSON.parse(f.db.prepare('SELECT payload FROM rollout_workspace').get().payload);
+  workspace.hosts[0].os='Linux';
+  f.db.prepare('UPDATE rollout_workspace SET payload=?').run(JSON.stringify(workspace));
+  f.db.prepare('INSERT INTO trivy_scan(host,interval,next_due) VALUES(?,?,?)').run('one',168,f.time()+minute);
+  for (let i=0;i<2;i++) scheduler(f.db,f.time);
+  const plans=f.api('schedule').plans;
+  assert.equal(plans.length,1);
+  assert.equal(plans[0].repeat,'weekly');
+  assert.equal(plans[0].next_due,f.time()+minute);
+  assert.equal(f.db.prepare('SELECT interval FROM trivy_scan').get().interval,0);
 });

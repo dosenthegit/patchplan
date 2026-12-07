@@ -145,7 +145,7 @@ function seed(time) {
   const sampleScan=db.prepare('INSERT OR REPLACE INTO trivy_scan(host,received,result) VALUES(?,?,?)');
   workspace.hosts.filter(host=>host.os==='Linux').forEach((host,index)=>{
     const status=['completed','partial','failed','completed'][index%4];
-    const findings=index%4<2?[{id:'DEMO-ADVISORY-001',package:'sample-library',installed:'1.0',fixed:'1.1',severity:'HIGH'}]:[];
+    const findings=index%4<2?[{id:'DEMO-ADVISORY-001',title:'Sample package advisory',package:'sample-library',installed:'1.0',fixed:'1.1',severity:'HIGH'}]:[];
     sampleScan.run(host.id,time-hour,JSON.stringify({status,findings,total:findings.length,
       reason:status==='failed'?'Sample database download failure':status==='partial'?'Sample incomplete package inventory':''}));
   });
@@ -160,7 +160,7 @@ function seed(time) {
   }};
 }
 
-const routes=new Set(['/api/demo/schedules','/api/demo/schedules/result','/api/demo/schedules/targets','/api/demo/inventory','/api/demo/overview','/api/demo/patches','/api/demo/patches/hosts','/api/demo/reports','/api/demo/reports/pdf']);
+const routes=new Set(['/api/demo/vulnerabilities','/api/demo/agents','/api/demo/schedules','/api/demo/schedules/result','/api/demo/schedules/targets','/api/demo/inventory','/api/demo/overview','/api/demo/patches','/api/demo/patches/hosts','/api/demo/reports','/api/demo/reports/pdf']);
 let sample, sampledAt=0;
 
 export function demoApi(path, method, params) {

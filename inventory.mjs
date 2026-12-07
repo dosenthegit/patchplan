@@ -96,13 +96,15 @@ export const distributionReport = `SELECT json_extract(d.payload,'$.system.os') 
   ORDER BY d.received DESC, d.channel LIMIT 1`;
 
 export function inventories(db, listHosts, now, registeredRunners) {
-  const summary = db.prepare(`SELECT i.host,i.channel,i.received,i.update_state,i.total,
+  const summarySql = `SELECT i.host,i.channel,i.received,i.update_state,i.total,
     json_extract(i.payload,'$.system.os') AS os, json_extract(i.payload,'$.system.version') AS version,
     r.host IS NOT NULL AND r.last_seen IS NOT NULL AND r.last_seen >= i.received AS active,
     NOT EXISTS (SELECT 1 FROM schedule_result q WHERE q.host=i.host AND q.channel=i.channel
       AND q.state IN (${inventoryChangingStates}) AND q.finished > i.received) AS after_patch
     FROM runner_inventory i LEFT JOIN (${registeredRunners}) r ON r.host=i.host AND r.channel=i.channel
-    ORDER BY i.received DESC`);
+    `;
+  const summary=db.prepare(summarySql+' ORDER BY i.received DESC');
+  const hostSummary=db.prepare(summarySql+' WHERE i.host=? ORDER BY i.received DESC');
   const distributionName = db.prepare(`SELECT (${distributionReport}) AS name
     FROM (SELECT ? AS host, ? AS os) h`);
   const distributionByHost = () => new Map(listHosts().map(host=>[
@@ -132,15 +134,27 @@ export function inventories(db, listHosts, now, registeredRunners) {
     },
     save(runner, snapshot, time) {
       save.run(runner.host,runner.channel,time,snapshot.updateState,snapshot.total,JSON.stringify(snapshot));
+      if (['ok','partial'].includes(snapshot.updateState)) {
+        const offers=JSON.stringify(snapshot.updates.map(u=>({pkg:u.id || u.name,version:u.candidate || '',installed:u.current || '',security:Number(u.security)})));
+        if (snapshot.updateState==='ok' && !snapshot.truncated) {
+          db.prepare(`UPDATE offer_history SET resolved=? WHERE host=? AND channel=? AND resolved IS NULL AND (package,version) NOT IN
+            (SELECT j.value->>'pkg',j.value->>'version' FROM json_each(?) j)`).run(time,runner.host,runner.channel,offers);
+        }
+        db.prepare(`INSERT INTO offer_history(host,channel,package,version,installed,first_seen,last_seen,security)
+          SELECT ?,?,j.value->>'pkg',j.value->>'version',j.value->>'installed',?,?,j.value->>'security' FROM json_each(?) j WHERE true
+          ON CONFLICT(host,channel,package,version) WHERE resolved IS NULL DO UPDATE SET last_seen=excluded.last_seen,installed=excluded.installed,security=max(offer_history.security,excluded.security)`)
+          .run(runner.host,runner.channel,time,time,offers);
+      }
       const boot = snapshot.system.boot;
       if (boot > 0 && boot <= time) saveBoot.run(runner.host,boot);
     },
     distributionByHost,
+    hostSummary(id) { return hostSummary.all(id); },
     list() {
       const distros = distributionByHost();
       const hosts = listHosts().map(({id,name,os,site,env,group})=>({id,name,os,site,env,group,distribution:distros.get(id) ?? 'Unknown'}));
       const {details,serverTime} = this.dashboard({rollout:true});
-      const coverage = Object.fromEntries(details.map(row=>[row.id,{status:row.status,issues:row.inventoryIssues}]));
+      const coverage = Object.fromEntries(details.map(row=>[row.id,{status:row.status,complete:row.complete,issues:row.inventoryIssues}]));
       return { hosts, coverage, snapshots:summary.all().map(({host,channel,received,update_state,total,active,after_patch})=>({host,channel,received,update_state,total,active,after_patch})), serverTime };
     },
     dashboard({ report = false, rollout = false, channel } = {}) {
@@ -150,7 +164,7 @@ export function inventories(db, listHosts, now, registeredRunners) {
       const distros = report ? distributionByHost() : null;
       const systems = new Map();
       const details = [];
-      const stats = { total:0, pending:0, clear:0, unknown:0, offers:0, awaitingScan:0 };
+      const stats = { total:0, pending:0, clear:0, unknown:0, offers:0, incomplete:0, awaitingScan:0 };
       for (const host of listHosts()) {
         if (channel === 'winget' && host.os !== 'Windows') continue;
         const required = host.os === 'Linux' ? 'linux' : 'windows-update';
@@ -177,6 +191,7 @@ export function inventories(db, listHosts, now, registeredRunners) {
           row.channel === channel && row.update_state === 'ok'));
         const status = offers ? 'pending' : current ? 'clear' : 'unknown';
         stats.total++;
+        if (!current) stats.incomplete++;
         stats.offers += offers;
         if (awaitingScan) stats.awaitingScan++;
         stats[status]++;

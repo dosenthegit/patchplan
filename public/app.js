@@ -40,7 +40,7 @@ const tag = (label, tone = tones[label] ?? 'neutral') => '<span class="tag '+ton
 const btn = (label, action, glyph, kind = '') => '<button type="button" class="button '+kind+'" data-action="'+action+'">'+(glyph ? icon(glyph,17) : '')+esc(label)+'</button>';
 const navigation = [
   ['Overview','overview','grid'],['Host inventory','hosts','server'],['Agent status','agents','activity'],
-  ['Rollout Status','guide','clipboard'],['History','history','history']
+  ['Rollout Status','guide','clipboard'],['Change history','history','history']
 ];
 const views = new Set(navigation.map(([, route]) => route));
 const currentRoute = () => {
@@ -60,6 +60,7 @@ let rolloutCheckedAt = 0, rolloutError = false;
 let hostRemovals = [], rebootRequired = new Set(), liveRollout = new Map();
 let securityInfo;
 let agentAutoUpdate = false;
+let contactCheckedAt = 0, rolloutFilter = '';
 let agentContacts = null, contactLoad = null, contactError = '';
 const channelName = { linux:'Linux', 'windows-update':'Windows Update', winget:'WinGet', trivy:'Trivy' };
 function contact(h) {
@@ -70,7 +71,7 @@ function refreshContacts(background = false) {
   if (contactLoad) return contactLoad;
   contactLoad = (async () => {
     try {
-      const response = await fetch('/api/schedule/agents');
+      const response = await fetch(demo?'/api/demo/agents':'/api/schedule/agents');
       if (!response.ok) throw new Error('Could not load agent contact information.');
       const { runners, agentsAutoUpdate } = await response.json();
       agentAutoUpdate = agentsAutoUpdate;
@@ -79,12 +80,10 @@ function refreshContacts(background = false) {
         if (!indexed.has(runner.host)) indexed.set(runner.host, []);
         indexed.get(runner.host).push(runner);
       }
-      agentContacts = indexed;
+      agentContacts = indexed; contactCheckedAt = Date.now();
       contactError = '';
     } catch (error) {
-      if (background) return;
-      agentContacts = null;
-      contactError = 'Could not load agent contact information. Try refreshing.';
+      contactError = 'Agent contact could not be refreshed.'+(contactCheckedAt?' Last successful refresh '+fmt(contactCheckedAt)+'.':'');
     } finally { contactLoad = null; }
   })();
   return contactLoad;
@@ -92,7 +91,7 @@ function refreshContacts(background = false) {
 
 async function updateContacts() {
   await refreshContacts();
-  if (!demo && view === 'agents') render();
+  if (view === 'agents') render();
 }
 
 function notify(message) {
@@ -126,7 +125,7 @@ async function refreshRollout() {
   } catch { rolloutError = true; }
 }
 async function load() {
-  if (demo) { if (view === 'overview') await refreshDashboard(); return; }
+  if (demo) { if (view === 'overview') await refreshDashboard(); if(view==='agents') await refreshContacts(); return; }
   try {
     const response = await fetch('/api/workspace');
     const payload = await response.json();
@@ -185,7 +184,7 @@ function go(route, preset = {}) {
   if (location.hash !== '#'+route) history.pushState(null,'','#'+route);
   render();
   window.scrollTo(0,0);
-  if (!demo && liveReady && route === 'agents') updateContacts();
+  if ((demo || liveReady) && route === 'agents') updateContacts();
   if (!demo && liveReady && route === 'hosts') {
     refreshRollout().then(()=>{ if (!demo && view === 'hosts') updateHostResults(); });
   }
@@ -262,7 +261,7 @@ function overview() {
   const patchLevels = [
     ['Updates reported',stats.pending,'amber'],
     ['No updates reported',stats.clear,'green'],
-    ['Incomplete inventory',stats.unknown,'neutral']
+    ['Incomplete inventory',stats.incomplete,'neutral']
   ];
   const distribution = systems.map(system=>'<tr class="os-family"><th scope="row">'+esc(system.os)+'</th><td>'+number.format(system.total)+'</td><td>'+
     '<div class="os-share"><span>'+percent.format(portion(system.total))+'</span><div class="os-track" aria-hidden="true"><div style="width:'+100*portion(system.total)+'%"></div></div></div></td></tr>'+
@@ -309,7 +308,7 @@ function getHosts() {
 }
 function filterBar(items) {
   const fields = [['Operating system','os',oses],['Site','site',values(items,'site')],['Environment','env',values(items,'env')],['Host group','group',values(items,'group')],
-    ...(view === 'agents' ? [['Agent status','agent',agents],...(!demo ? [['Channel','channel',Object.entries(channelName).map(([id,label])=>[label,id])]] : [])] : [['Error type','errorType',errors],['Rollout status','state',demo?states:[...states,'Removal pending','Unknown']]])];
+    ...(view === 'agents' ? [['Agent status','agent',agents],['Channel','channel',Object.entries(channelName).map(([id,label])=>[label,id])]] : [['Error type','errorType',errors],['Rollout status','state',demo?states:[...states,'Removal pending','Unknown']]])];
   return '<div class="filter-bar"><label class="search">'+icon('search',17)+'<input type="search" id="host-search" placeholder="Search hosts…" aria-label="Search hosts" value="'+esc(searchQuery)+'"></label>'+
     '<div class="filter-controls">'+fields.map(([label,k,options])=>select('filter-'+k,[[label,''],...options],filters[k]??'','data-filter="'+k+'" aria-label="'+label+'"')).join('')+'</div>'+
     '<div class="filter-end">'+(view === 'hosts' ? select('group-by',[['Group by',''],['Operating system','os'],['Environment','env'],['Site','site'],['Host group','group']],groupBy,'id="group-by" aria-label="Group hosts"'):'')+
@@ -373,12 +372,12 @@ function agentRow(host) {
   const admin = !demo && securityInfo?.role==='admin';
   const channelIds = host.os==='Windows' ? ['windows-update','winget'] : ['linux'];
   const channels = channelIds.map(channel=>{
-    const runner = !demo && runners.find(entry=>entry.channel===channel);
-    const status = demo ? {status:'Unknown',lastSeen:0} : runnerContact(
+    const runner = runners.find(entry=>entry.channel===channel);
+    const status = runnerContact(
       agentContacts ? (runner ? [runner] : []) : null,data().threshold);
     const updateStatus = runner && (runner.update_requested!=null ? 'Update queued' : runner.update_available ? 'Update available' : '');
     return '<div class="agent-channel"><b>'+esc(channelName[channel])+'</b>'+
-      (demo ? '<small>No channel data in demo</small>' : tag(status.status))+
+      tag(status.status)+
       (runner ? '<small>'+esc(runner.agent_version || 'Version unreported')+
         (updateStatus?' · '+esc(updateStatus):'')+'</small>' : '')+
       (status.lastSeen ? '<small>Last contact '+fmt(status.lastSeen)+'</small>' : '')+
@@ -480,21 +479,24 @@ function guideView() {
           (state.lastSeen?' · '+fmt(state.lastSeen):'');
       }).join(' / ');
     const issues = (report.inventoryIssues ?? []).map(issue=>(channelName[issue.channel] ?? issue.channel)+' · '+issue.reason);
+    if (report.pilotGate) issues.unshift(report.pilotGate==='paused'?'Pilot rollout paused':'Awaiting pilot verification');
     if (report.offers) issues.unshift(report.offers+' reported update offers'+(report.awaitingScan?' · awaiting a new scan':''));
     return {host,report,contactEvidence,issues};
   });
   const verified = checks.filter(row=>row.report.state==='Verified').length;
   const attention = checks.filter(row=>['Failed','Action required'].includes(row.report.state)).length;
-  const rows = checks.map(({host,report,contactEvidence,issues})=>'<tr><td><button type="button" class="text-btn" data-action="agent-host:'+esc(host.id)+'">'+esc(host.name)+'</button></td>'+
+  const visible = checks.filter(({report})=>!rolloutFilter || (rolloutFilter==='attention' ? ['Failed','Action required'].includes(report.state) : !['Verified','Failed','Action required'].includes(report.state)));
+  const rows = visible.map(({host,report,contactEvidence,issues})=>'<tr><td><button type="button" class="text-btn" data-action="agent-host:'+esc(host.id)+'">'+esc(host.name)+'</button></td>'+
     '<td>'+tag(report.state)+'</td><td>'+esc(contactEvidence)+'</td><td>'+esc(issues.join(' / ') || (report.verified?'Current inventory verified':'—'))+'</td>'+
     '<td>'+esc(report.error || report.reason || host.evidence || '—')+'</td><td>'+fmt(report.verified)+'</td></tr>').join('');
-  return title+'<p class="scheduler-message" role="status">'+esc(notice)+'</p>'+
+  return title+'<p class="scheduler-message" role="status">'+esc([notice, !demo && contactError].filter(Boolean).join(' '))+'</p>'+
     metrics([['Verified',verified,'Current agent and patch evidence','shield','green'],
       ['Needs attention',attention,'Failed or action required','alert','amber'],
       ['Awaiting verification',hosts.length-verified-attention,'Planned, in progress or unknown','clock','blue']])+
     '<section class="panel space-top">'+panelTitle('Host checks','Status and evidence are derived from reports received by Patchplan.')+
+    '<div class="filter-bar">'+select('rollout-filter',[['All statuses',''],['Needs attention','attention'],['Awaiting verification','awaiting']],rolloutFilter,'id="rollout-filter" aria-label="Rollout status"')+'</div>'+
     (rows?'<div class="table-wrap"><table><thead><tr><th>Host</th><th>Status</th><th>Agent contact</th><th>Patch inventory</th><th>Evidence / next check</th><th>Verified</th></tr></thead><tbody>'+rows+'</tbody></table></div>':
-      emptyState('server','No hosts registered','Add hosts to see rollout evidence.'))+'</section>'+
+      emptyState('server',hosts.length?'No matching hosts':'No hosts registered',''))+'</section>'+
     '<details class="space-top"><summary>Manual rollout records</summary>'+manualRolloutRecords()+'</details>';
 }
 
@@ -512,7 +514,7 @@ function manualRolloutRecords() {
 
 function historyView() {
   const list = data().history, maxPage = Math.max(1,Math.ceil(list.length/30)), page = Math.min(historyPage,maxPage), start = (page-1)*30;
-  return header('History','Review changes to the inventory, run results, checks and settings.',
+  return header('Change history','Review changes to the inventory, run results, checks and settings.',
     !demo && securityInfo?.role==='admin'?'<a class="button" href="/api/security/audit">Security audit (JSON)</a>':'')+
     '<section class="panel">'+panelTitle('Change history')+
     (list.length?'<div class="table-wrap"><table><thead><tr><th>Time ('+timeZone+')</th><th>Change</th><th>Details</th></tr></thead><tbody>'+
@@ -778,6 +780,7 @@ document.addEventListener('click', event => {
   const actions = {
     'mode':()=>{
       if (busy) return;
+      agentContacts=null; contactCheckedAt=0; contactError='';
       demo = !demo;
       localStorage.setItem('patchplan-mode',demo?'demo':'live');
       go('overview');
@@ -833,6 +836,7 @@ document.addEventListener('input',event=>{
   }
 });
 document.addEventListener('change',async event=>{
+  if (event.target.id==='rollout-filter') { rolloutFilter=event.target.value; render(); return; }
   const input = event.target;
   if (input.dataset.filter) {filters[input.dataset.filter]=input.value;hostPage=1;updateHostResults();}
   if (input.id==='group-by') {groupBy=input.value;hostPage=1;updateHostResults();}

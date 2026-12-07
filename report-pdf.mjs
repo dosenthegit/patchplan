@@ -113,8 +113,8 @@ export async function makeReportPdf(definition, inventory, packages, failures, d
     else line('Patch status uses scans up to 12 hours old. A host may have reported updates and still lack complete coverage. Pending updates can include security fixes flagged by the agent.',{color:slate});
     const groupRows = (keyOf) => [...Map.groupBy(hosts,keyOf)].sort(([a],[b])=>a.localeCompare(b,'en',{numeric:true}))
       .map(([key,rows])=>[key,int(rows.length),int(rows.filter(h=>h.status==='pending').length),
-        int(rows.filter(h=>h.status==='clear').length),int(rows.filter(h=>h.status==='unknown').length)]);
-    const counts = [['Hosts',50],['Pending',58],['Clear',50],['Unknown',63]];
+        int(rows.filter(h=>h.status==='clear').length),int(rows.filter(h=>!h.complete).length)]);
+    const counts = [['Hosts',50],['Pending',58],['Clear',50],['Incomplete',63]];
     const groups = groupRows(h=>[h.site,h.env,h.group].filter(Boolean).join(' / ') || 'Unassigned');
     table('Patch status by site, environment and group',[['Site / environment / group',286],...counts],groups.slice(0,limit),groups.length);
     const systems = groupRows(h=>[h.osName,h.osName.includes(h.version)?'':h.version].filter(Boolean).join(' · '));
@@ -125,6 +125,14 @@ export async function makeReportPdf(definition, inventory, packages, failures, d
     table('Pending packages and updates',[['Package or update',155],['Channel',100],['Hosts',48],['Latest report',125],['Security',79]],
       packages.rows.map(p=>[p.name,channelLabel[p.channel],int(p.hosts),stamp(p.received),p.security?'Flagged':'—']),packages.total);
     line('Package details use individual updates included in the agent reports. Truncated scans may have additional offers.',{color:slate});
+    const byId=new Map(hosts.map(host=>[host.id,host]));
+    if (inventory.criticalOverdue.length) table('Open offers older than 14 days with matching critical Trivy findings',
+      [['Host group',124],['Host',115],['Package',162],['First seen',106]],inventory.criticalOverdue.map(r=>[
+        byId.get(r.host).group,byId.get(r.host).name,r.package,stamp(r.first_seen)]),inventory.criticalOverdue[0].total);
+    table('Update age and resolution',[['Host / group',100],['Package / version',138],['First seen',85],['Days',36],['Resolved',83],['Security',65]],
+      inventory.aging.map(r=>[byId.get(r.host).name+' / '+byId.get(r.host).group,r.package+' '+r.version,stamp(r.first_seen),int(Math.floor(((r.resolved ?? inventory.serverTime)-r.first_seen)/86400000)),r.resolved?stamp(r.resolved):'Open',r.security?'Flagged':'—']),inventory.aging[0]?.total ?? 0);
+    if (inventory.exceptions.length) table('Active package exceptions',[['Package',110],['Channel',75],['Group',70],['Until',85],['Reason',167]],
+      inventory.exceptions.map(r=>[r.package,channelLabel[r.channel],r.host_group,stamp(r.expires),r.reason]),inventory.exceptions.length);
     if (!winget) {
       table('APT repository version differences',[['Package',156],['Installed version',150],['Repository version',150],['Hosts',51]],
         differences.rows.map(r=>[r.name,r.installed,r.latest,int(r.hosts)]),differences.total);

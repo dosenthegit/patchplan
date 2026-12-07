@@ -20,6 +20,31 @@ const table = (labels,rows) => '<div class="table-wrap"><table><thead><tr>'+labe
 
 let context, distributionHosts = [], active, readCount = 0, targetRead = 0, searchTimer, request;
 let page = 0;
+async function exceptionRequest(body) {
+  const response=await fetch('/api/schedule/exceptions',body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{});
+  const data=await response.json();
+  if (!response.ok) throw new Error(data.message || 'Could not load patch exceptions.');
+  return data;
+}
+async function loadExceptions() {
+  const panel=$('#package-exceptions');
+  if (!panel) return;
+  try {
+    const data=await exceptionRequest();
+    panel.innerHTML='<summary>Active package exceptions ('+count(data.rows.length)+')</summary>'+
+      (data.rows.length?table(['Package','Channel','Host group','Until','Reason',''],data.rows.map((r,i)=>
+        '<tr><td>'+display(r.package)+'</td><td>'+display(channels[r.channel])+'</td><td>'+display(r.host_group)+'</td><td>'+format.format(r.expires)+'</td><td>'+display(r.reason)+'</td><td>'+
+        (data.canManage?'<button type="button" class="button" data-remove="'+i+'">End exception</button>':'')+'</td></tr>').join('')):'<p>No active exceptions.</p>');
+    panel.onclick=async event=>{
+      const control=event.target.closest('[data-remove]');
+      if (!control) return;
+      const r=data.rows[Number(control.dataset.remove)];
+      if (!confirm('End the exception for '+r.package+' in '+r.host_group+'?')) return;
+      try { await exceptionRequest({channel:r.channel,package:r.package,group:r.host_group,remove:true}); await loadExceptions(); }
+      catch(error) { $('#patch-list-status').textContent=error.message; }
+    };
+  } catch(error) {panel.textContent=error.message;}
+}
 const filter = {q:'',os:'',distribution:'',host:'',group:'',site:'',env:'',channel:'',security:'',state:'',sort:'package'};
 const initial = new URLSearchParams(location.search);
 filter.q = initial.get('q') ?? '';
@@ -66,6 +91,10 @@ export function showPatchManagement(container, hosts) {
       if (control.selectedIndex===-1) { control.selectedIndex=0; filter[control.dataset.patchFilter]=control.value; }
     }
   });
+  if (!demo) {
+    container.insertAdjacentHTML('beforeend','<details class="panel space-top" id="package-exceptions"><summary>Active package exceptions</summary></details>');
+    loadExceptions();
+  }
   syncDistributionFilter();
   loadPatches();
 }
@@ -114,7 +143,7 @@ async function loadPatches(background = false) {
       button('Previous','page','value="'+(page-1)+'" '+(page<1?'disabled':''))+
       button('Next','page','value="'+(page+1)+'" '+(page+1>=max?'disabled':''))+'</div></div>' :
       '<div class="empty">'+(Object.entries(filter).some(([key,value])=>key!=='sort'&&value)?
-        'No reported patches or version differences match the filters.':'Host reports contain no offered patches or repository version differences.')+'</div>';
+        (initial.has('advisory')?'No update currently offered for this package.':'No reported patches or version differences match the filters.'):'Host reports contain no offered patches or repository version differences.')+'</div>';
     rows.inert=false;
     if (!background && linkedPackage) {
       const index = active.findIndex(patch=>patch.package===linkedPackage && patch.channel===filter.channel);
@@ -154,6 +183,7 @@ async function openTargets(patch, opener) {
         '<label class="field" id="patch-wall" hidden><span>Start time ('+timeZone+')</span><input type="datetime-local" name="wall" disabled></label>'+
         '<label class="field"><span>Maximum concurrent hosts</span><input type="number" name="parallel" min="1" max="100" value="10" required></label></div>'+
         '<p class="muted">For immediate starts, the agent picks up the job on its next contact within 60 minutes. Linux and WinGet install the version offered when the job runs.</p>':'')+
+      (!demo && canSchedule?'<details><summary>Defer package for a host group</summary><label>Group <select id="exception-group">'+options([...new Set(hosts.map(h=>h.group).filter(Boolean))].map(g=>[g,g]))+'</select></label> <label>Days <input id="exception-days" type="number" min="1" max="365" value="7"></label> <label>Reason <input id="exception-reason" maxlength="500"></label> '+button('Save exception','defer')+'</details>':'')+
       (demo?'<p class="muted">Demo selection is for preview only. Open the live workspace to queue updates.</p>':'')+
       '<p class="form-error" id="patch-error" role="alert"></p></div><footer>'+button('Close','close')+
       (canSchedule&&!demo?'<button class="button primary" type="submit" id="patch-submit">Queue patching</button>':'')+'</footer></form>';
@@ -199,6 +229,13 @@ document.addEventListener('click',event=>{
   const element=event.target.closest('button[data-patch-action]');
   if (!element || element.disabled) return;
   const action=element.dataset.patchAction;
+  if (action==='defer' && request && !request.pending) {
+    const days=Number($d('#exception-days').value);
+    if (!Number.isInteger(days) || days<1 || days>365) { $d('#patch-error').textContent='Enter 1 to 365 days.'; return; }
+    element.disabled=true;
+    exceptionRequest({channel:request.patch.channel,package:request.patch.package,group:$d('#exception-group').value,reason:$d('#exception-reason').value,expires:Date.now()+days*86400000})
+      .then(()=>{dialog.close();loadExceptions();loadPatches();}).catch(error=>{$d('#patch-error').textContent=error.message;}).finally(()=>{element.disabled=false;});
+  }
   if (action==='page') { page=Number(element.value);loadPatches(); }
   if (action==='targets' && active?.[Number(element.value)]) openTargets(active[Number(element.value)],element);
   if (action==='close' && !request?.pending) dialog.close();

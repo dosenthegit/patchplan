@@ -1,7 +1,7 @@
 param([Parameter(Mandatory)][string]$Config, [switch]$InventoryOnly)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
-$agentVersion = '2.0.67'
+$agentVersion = '2.0.68'
 $script:runnerLog = $null
 $script:runnerStage = 'startup'
 
@@ -188,7 +188,7 @@ function Publish-Result([hashtable]$Entry) {
     Remove-Item -LiteralPath $journal
 }
 
-function Invoke-WindowsUpdates([string[]]$Packages) {
+function Invoke-WindowsUpdates([string[]]$Packages, [string[]]$Excluded = @()) {
     if (@($Packages | Where-Object { $_ -notmatch '^KB\d{4,10}$' }).Count -gt 0) {
         return New-Result 'failed' 'Invalid KB number.'
     }
@@ -204,6 +204,7 @@ function Invoke-WindowsUpdates([string[]]$Packages) {
     for ($i=0; $i -lt $search.Updates.Count; $i++) {
         $update = $search.Updates.Item($i)
         $ids = @(foreach ($number in $update.KBArticleIDs) { 'KB' + $number })
+        if (@($ids | Where-Object { $_ -in $Excluded }).Count) { continue }
         if (@($Packages).Count -eq 0 -or @($ids | Where-Object { $_ -in $Packages }).Count -gt 0) {
             $selected.Add(@{update=$update; label=("$($ids -join ', ') $($update.Title)").Trim()})
             foreach ($kb in $ids) { $matchesKb[$kb] = $true }
@@ -321,7 +322,7 @@ function Get-WinGetInventory {
     } finally { Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue }
 }
 
-function Update-WinGetPackages([string[]]$Packages) {
+function Update-WinGetPackages([string[]]$Packages, [string[]]$Excluded = @()) {
     if ([Security.Principal.WindowsIdentity]::GetCurrent().IsSystem) {
         return New-Result 'failed' 'Run WinGet CLI in a user session.'
     }
@@ -331,12 +332,13 @@ function Update-WinGetPackages([string[]]$Packages) {
     $winget = Get-Command winget.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $winget) { return New-Result 'failed' 'WinGet is unavailable to the user. Install App Installer and try winget --version.' }
     $before = Get-WinGetInventory
-    $requests = if (@($Packages).Count -gt 0) { $Packages } else { '*' }
+    $requests = if (@($Packages).Count -gt 0) { $Packages } elseif (@($Excluded | Where-Object { $_ }).Count) { @($before.Keys | Where-Object { $_ -notin $Excluded }) } else { '*' }
     $notes = [Collections.Generic.List[string]]::new()
     $attempts = 0
     $failures = 0
     $success = 0
     foreach ($pkg in $requests) {
+        if ($pkg -in $Excluded) { continue }
         $argsForWinGet = @('upgrade','--silent','--disable-interactivity')
         if ($pkg -eq '*') { $argsForWinGet += '--all' }
         else { $argsForWinGet += @('--id',$pkg,'--exact') }
@@ -376,7 +378,7 @@ function Import-PatchplanWinGetModule {
     Import-Module -Name $manifest.FullName -Global -ErrorAction Stop
 }
 
-function Update-SystemWinGetPackages([string[]]$Packages) {
+function Update-SystemWinGetPackages([string[]]$Packages, [string[]]$Excluded = @()) {
     if (-not [Security.Principal.WindowsIdentity]::GetCurrent().IsSystem -or
         -not $settings.PSObject.Properties['acceptWinget'] -or $settings.acceptWinget -ne $true) {
         return New-Result 'failed' 'SYSTEM and locally accepted WinGet agreements are required.'
@@ -386,7 +388,7 @@ function Update-SystemWinGetPackages([string[]]$Packages) {
     }
     Import-PatchplanWinGetModule
     $before = @(Get-WinGetPackage -AcceptSourceAgreements)
-    $candidates = @($before | Where-Object { $_.IsUpdateAvailable -and (@($Packages).Count -eq 0 -or $_.Id -in $Packages) })
+    $candidates = @($before | Where-Object { $_.IsUpdateAvailable -and $_.Id -notin $Excluded -and (@($Packages).Count -eq 0 -or $_.Id -in $Packages) })
     $notes = [Collections.Generic.List[string]]::new()
     $changed = [Collections.Generic.List[string]]::new()
     foreach ($pkg in $Packages) {
@@ -476,7 +478,7 @@ try {
     if ($raw) {
         $job = $raw.job
     } else {
-        $reply = Invoke-JobApi 'poll' @{agentVersion=$agentVersion;wantInstalledPackages=$true;reserveJob=$true;supportsRemoval=$true}
+        $reply = Invoke-JobApi 'poll' @{agentVersion=$agentVersion;packageExceptions=$true;wantInstalledPackages=$true;reserveJob=$true;supportsRemoval=$true}
         if ($reply.PSObject.Properties['agentUpdateAvailable'] -and $reply.agentUpdateAvailable) {
             try { if (Update-AgentRuntime) { return } } catch { Write-RunnerFailure $_ }
         }
@@ -495,7 +497,7 @@ try {
                 $snapshot = @{system=@{hostname=[Environment]::MachineName};updates=@();repos=@();total=0
                     updateState='error';repoState='error';packageComparison=$true;installedPackages=@{state='error';total=0;rows=@()};notes=@('The inventory scan failed or timed out.')}
             }
-            $reply = Invoke-JobApi 'poll' @{inventory=$snapshot;wantInstalledPackages=$true;reserveJob=$true;supportsRemoval=$true}
+            $reply = Invoke-JobApi 'poll' @{inventory=$snapshot;packageExceptions=$true;wantInstalledPackages=$true;reserveJob=$true;supportsRemoval=$true}
             if ($reply.PSObject.Properties['inventoryAccepted'] -and $reply.inventoryAccepted -eq $false) {
                 Write-Warning 'Patchplan rejected the inventory report.'
             }
@@ -537,12 +539,12 @@ try {
             if ($LASTEXITCODE -eq 0) { return }
             $entry.result = New-Result 'failed' ('shutdown.exe returned code ' + $LASTEXITCODE)
         } elseif ($job.action -eq 'windows-update' -and $settings.channel -eq 'windows-update') {
-            $entry.result = Invoke-WindowsUpdates -Packages ([string[]]@($job.packages))
+            $entry.result = Invoke-WindowsUpdates -Packages ([string[]]@($job.packages)) -Excluded $(if ($job.PSObject.Properties['excluded']) { $job.excluded })
         } elseif ($job.action -eq 'winget' -and $settings.channel -eq 'winget') {
             if ($settings.PSObject.Properties['wingetSystem'] -and $settings.wingetSystem) {
-                $entry.result = Update-SystemWinGetPackages -Packages ([string[]]@($job.packages))
+                $entry.result = Update-SystemWinGetPackages -Packages ([string[]]@($job.packages)) -Excluded $(if ($job.PSObject.Properties['excluded']) { $job.excluded })
             } else {
-                $entry.result = Update-WinGetPackages -Packages ([string[]]@($job.packages))
+                $entry.result = Update-WinGetPackages -Packages ([string[]]@($job.packages)) -Excluded $(if ($job.PSObject.Properties['excluded']) { $job.excluded })
             }
         } else { $entry.result = New-Result 'failed' 'This agent channel does not support the action.' }
     } catch {

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Poll a Patchplan server for Linux patch and reboot jobs."""
 import base64
+import configparser
 import datetime
 import errno
 import fcntl
@@ -18,7 +19,7 @@ import tempfile
 import time
 from urllib import error, parse, request
 
-AGENT_VERSION = "2.0.67"
+AGENT_VERSION = "2.0.68"
 CONFIG = Path("/etc/patchplan-agent/runner.json")
 TRIVY_MANAGED = CONFIG.with_name("manage-trivy")
 STATE = Path("/var/lib/patchplan-agent")
@@ -80,8 +81,10 @@ def output(argv):
     return subprocess.check_output(argv, text=True, timeout=90, stderr=subprocess.STDOUT)
 
 
-def run(argv):
+def run(argv, environment=None):
     env = {**os.environ, "LC_ALL": "C", "DEBIAN_FRONTEND": "noninteractive"}
+    if environment:
+        env.update(environment)
     with tempfile.TemporaryFile() as log:
         process = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL,
                                  stdout=log, stderr=subprocess.STDOUT)
@@ -105,7 +108,7 @@ def result(state, message, installed="", reboot=False):
     return dict(state=state, message=message, installed=installed, reboot=reboot)
 
 
-def patch(raw):
+def patch(raw, excluded=None):
     if not isinstance(raw, list) or len(raw) > 50 or not all(isinstance(p, str) and PACKAGE.fullmatch(p) for p in raw):
         return result("failed", "Invalid package list.")
     from patchplan_inventory import apk_installed, package_manager
@@ -113,6 +116,9 @@ def patch(raw):
     if not manager:
         return result("failed", "This Linux distribution or package manager is unsupported.")
     binary = Path(manager).name
+    excluded = excluded or []
+    if not isinstance(excluded, list) or not all(isinstance(p, str) and PACKAGE.fullmatch(p) for p in excluded):
+        return result("action", "Invalid package exceptions.")
     debian = binary == "apt-get"
     read_packages = apk_installed if binary == "apk" else lambda: installed_packages(debian)
     before = read_packages()
@@ -141,7 +147,53 @@ def patch(raw):
         args += ["--", *raw] if raw else []
     else:
         args = [manager, "-y", "--refresh", "upgrade", *(["--", *raw] if raw else [])]
-    rc, message = run(args)
+    if excluded and binary == "zypper":
+        # Give only this solver process a private locks file. Preserve the
+        # system's existing locks and the rest of its zypp configuration.
+        source = Path(os.environ.get("ZYPP_CONF", "/etc/zypp/zypp.conf"))
+        config = configparser.RawConfigParser(strict=False)
+        config.optionxform = str
+        if source.exists():
+            with source.open() as stream:
+                config.read_file(stream)
+        if not config.has_section("main"):
+            config.add_section("main")
+        with tempfile.TemporaryDirectory() as temporary:
+            locks = Path(temporary) / "locks"
+            original = Path(config.get("main", "locksfile.path", fallback="/etc/zypp/locks"))
+            if not original.is_absolute() or "{" in str(original):
+                return result("action", "Cannot resolve the configured libzypp locks file.")
+            locks.write_bytes(original.read_bytes() if original.exists() else b"")
+            with locks.open("a") as out:
+                for package in excluded:
+                    name = package.rsplit(".", 1)[0] if package in before else package
+                    out.write(f"\n\ntype: package\nsolvable_name: {name}\nmatch_type: exact\ncase_sensitive: on\n")
+            config.set("main", "locksfile.path", str(locks))
+            config.set("main", "locksfile.apply", "true")
+            settings = Path(temporary) / "zypp.conf"
+            with settings.open("w") as out:
+                config.write(out)
+            rc, message = run(args, {"ZYPP_CONF": str(settings)})
+    elif excluded and debian:
+        # Keep the existing APT preferences and preferences.d. Pin excluded
+        # packages for this invocation only, including dependency resolution.
+        with tempfile.NamedTemporaryFile(mode="wb") as pins:
+            preferences = Path("/etc/apt/preferences")
+            for package in excluded:
+                pins.write(f"\n\nPackage: {package}\nPin: version *\nPin-Priority: -1\n".encode())
+            if preferences.exists():
+                pins.write(b"\n" + preferences.read_bytes())
+            pins.flush()
+            rc, message = run([args[0], "-o", "Dir::Etc::preferences=" + pins.name, *args[1:]])
+    else:
+        if excluded and binary == "apk":
+            held = set(excluded)
+            if raw:
+                held.update(set(before).difference(raw))
+            args = [manager, "upgrade", "--no-self-upgrade", "--ignore", "--", *sorted(held)]
+        elif excluded:
+            args[1:1] = ["--exclude=" + package for package in excluded]
+        rc, message = run(args)
     after = read_packages()
     changes = "\n".join(f"{name} {before.get(name, '–')} → {version}"
                         for name, version in sorted(after.items()) if before.get(name) != version)
@@ -419,7 +471,7 @@ def work(config, journal_path):
     if entry:
         job = entry["job"]
     else:
-        poll_data = {"trivyEvidence": True, "agentVersion": AGENT_VERSION, "wantRepoPackages": bool(shutil.which("apt-get")), "wantInstalledPackages": True, "reserveJob": True, "supportsRemoval": True}
+        poll_data = {"trivyEvidence": True, "packageExceptions": True, "agentVersion": AGENT_VERSION, "wantRepoPackages": bool(shutil.which("apt-get")), "wantInstalledPackages": True, "reserveJob": True, "supportsRemoval": True}
         reply = api(config, "poll", poll_data)
         if reply.get("agentUpdateAvailable"):
             try:
@@ -471,7 +523,7 @@ def work(config, journal_path):
                 return
             entry["result"] = result("failed", "Could not schedule the restart.\n" + message)
         elif job["action"] == "linux":
-            entry["result"] = patch(job["packages"])
+            entry["result"] = patch(job["packages"], job.get("excluded"))
         else:
             entry["result"] = result("failed", "The Linux agent does not support this action.")
     except (OSError, ValueError, subprocess.SubprocessError) as exc:

@@ -258,6 +258,7 @@ const server = createServer({ headersTimeout:15_000, requestTimeout:45_000, maxH
         .map(value=>value.replace(/[\x00-\x1f\x7f]/g,'').slice(0,160)).join(' / ');
       const result = isReport ? await reporting.api(url.pathname,req.method,payload,url.searchParams) :
         schedule.api(url.pathname,req.method,payload,req.headers.authorization,url.searchParams,fingerprint,origin.startsWith('https://'));
+      if (url.pathname==='/api/schedule/exceptions' && req.method==='GET') result.canManage=['operator','admin'].includes(principal?.role);
       if (url.pathname==='/api/schedule/vulnerabilities' && req.method==='GET') result.canScan = principal?.role==='operator' || principal?.role==='admin';
       if (url.pathname==='/api/schedule' && req.method==='GET') result.canSchedule = principal?.role==='operator' || principal?.role==='admin';
       if (url.pathname==='/api/reports' && req.method==='GET') result.canManage = principal?.role==='admin';

@@ -71,10 +71,6 @@ export function vulnerabilities(db, central) {
     configure(host, body, now) {
       if (body.action==='scan') {
         query('UPDATE trivy_scan SET queued=COALESCE(queued,?) WHERE host=?').run(now,host);
-      } else if (body.action==='schedule' && [0,24,168].includes(body.hours)) {
-        const previous=get.get(host);
-        const next=body.hours ? previous.received ? Math.max(now,previous.received+body.hours*hour) : now : null;
-        query('UPDATE trivy_scan SET interval=?,next_due=? WHERE host=?').run(body.hours,next,host);
       } else throw new InputError('Select a supported scan action.');
       return {ok:true};
     },

@@ -12,7 +12,7 @@ const states = {
   missed:['Start window missed','amber'], cancelled:['Cancelled','neutral'], noop:['No updates available','neutral']
 };
 const planStates = {
-  active:['Active','green'], waiting:['Waiting for an agent','amber'], running:['Running','blue'],
+  paused:['Pilot rollout paused','amber'], pilot:['Awaiting pilot verification','amber'], active:['Active','green'], waiting:['Waiting for an agent','amber'], running:['Running','blue'],
   issues:['Completed with issues','amber'], finished:['Completed','neutral'], cancelled:['Cancelled','neutral']
 };
 const channel = h => h.os === 'Linux' ? ['linux'] : ['windows-update','winget'];
@@ -83,12 +83,12 @@ function render() {
       '</td><td><div class="actions">'+controls+'</div></td></tr>';
   }).join('');
   const runs = info.runs.map(r=>{
-    const state = r.running?'running':r.waiting?'waiting':r.cancelled===r.total?'cancelled':r.issues?'issues':'finished';
-    return '<tr><td><b>'+e(r.name)+'</b><small>'+e(actions[r.action])+'</small></td><td>'+time(r.due)+'</td><td>'+time(r.deadline)+
+    const state = r.gateState==='paused'?'paused':r.gateState==='pending'?'pilot':r.running?'running':r.waiting?'waiting':r.cancelled===r.total?'cancelled':r.issues?'issues':'finished';
+    return '<tr><td><b>'+e(r.name)+'</b><small>'+e(actions[r.action])+(r.pilotCount?' · Pilot verification required':'')+'</small></td><td>'+time(r.due)+'</td><td>'+time(r.deadline)+
     '</td><td>'+r.done+' / '+r.total+'</td><td>'+r.waiting+'</td><td>'+r.running+'</td><td>'+r.issues+
     '</td><td>'+tag(...planStates[state])+'</td><td>'+button('View host results','run',r.id)+'</td></tr>';
   }).join('');
-  out.innerHTML = panel('Schedules','Start times use '+timeZone+'. Target hosts are saved when you create the schedule.',
+  out.innerHTML = panel('Schedules','Start times use '+timeZone+'. Fixed lists are saved at creation. Dynamic groups resolve at each run.',
     plans?table(['Job','Package / KB','Hosts','Recurrence','Next start','Start window / limit','Status',''],plans):empty('Create a schedule for patching or restarting hosts.'),false)+
     panel('Run history','The latest 80 runs with results and installed packages for each host.',
     runs?table(['Job','Start time','Latest start','Successful','Waiting','Running','Issues','Status',''],runs):empty('No runs yet.'))+
@@ -132,7 +132,7 @@ function open(title, intro, html, label, handler) {
 }
 const matches = (h, action) => !h.removing && (action==='reboot'||channel(h).includes(action==='trivy'?'linux':action));
 const val = (form, key) => String(form.get(key)??'').trim();
-function planForm(plan, rebootHost = null) {
+function planForm(plan, rebootHost = null, presetAction = 'reboot') {
   if (!info?.inventory.length) return notify('Add hosts to your inventory first.');
   const available = info.inventory;
   const optionalStart = Boolean(plan && plan.next_due === null);
@@ -141,8 +141,8 @@ function planForm(plan, rebootHost = null) {
     'Choose the action, target hosts and start time.';
   open(title,description,
     '<div class="form-grid">'+
-    field('Job name','<input name="name" maxlength="160" value="'+e(plan?.name ?? (rebootHost ? 'Reboot · '+rebootHost.name : ''))+'" required>')+
-    field('Action',combo('action',Object.entries(actions),plan?.action ?? (rebootHost ? 'reboot' : undefined)))+
+    field('Job name','<input name="name" maxlength="160" value="'+e(plan?.name ?? (rebootHost ? actions[presetAction]+' · '+rebootHost.name : ''))+'" required>')+
+    field('Action',combo('action',Object.entries(actions),plan?.action ?? (rebootHost ? presetAction : undefined)))+
     (optionalStart?'<label class="field full"><span><input type="checkbox" name="reschedule"> Set a new start time</span></label>':'')+
     field('Start time ('+timeZone+')','<input type="datetime-local" name="wall" value="'+e(plan?.nextWall)+'" '+(optionalStart?'disabled':'required')+'>')+
     field('Recurrence',combo('repeat',Object.entries(recurrence),plan?.repeat))+
@@ -153,24 +153,31 @@ function planForm(plan, rebootHost = null) {
     ]))+'</div>'+
     field('Targets',combo('scope',[['selected','Selected hosts'],['group','Host group']]),true)+'</div>'+
     '<div id="group-picker" class="schedule-selects" hidden>'+
+    field('Group membership',combo('membership',[['fixed','Fixed host list'],['dynamic','Current members at run time']],plan?.membership?'dynamic':'fixed'))+
     field('Host group',combo('group',[['','Select group'],...unique(available.map(h=>h.group)).map(v=>[v,v])]))+
     field('Site',combo('site',[['','All sites'],...unique(available.map(h=>h.site)).map(v=>[v,v])]))+
     field('Environment',combo('env',[['','All environments'],...unique(available.map(h=>h.env)).map(v=>[v,v])]))+
     '</div><div id="host-picker"><div class="picker-search schedule-host-search"><input type="search" id="schedule-search" placeholder="Search by host, group, site or environment" aria-label="Search hosts">'+
     button('Select visible','pick','yes','')+button('Clear visible','pick','no','')+'</div><div id="target-hosts" class="picker-items"></div></div>'+
-    '<p class="muted" id="target-count"></p><div id="package-fields" class="form-grid schedule-filters">'+
+    '<label class="field" id="pilot-picker">Pilot hosts (optional)<select multiple name="pilots" aria-label="Pilot hosts"></select></label><p class="muted" id="target-count"></p><div id="package-fields" class="form-grid schedule-filters">'+
     field('Package IDs or KB numbers','<textarea rows="2" name="packages" maxlength="4000">'+e(plan?.packages.join('\n'))+'</textarea>',true)+
     '<label class="field full"><span><input type="checkbox" name="all" '+(plan&&!plan.packages.length?'checked':'')+'> Install all available updates when the list is empty</span></label></div>'+
     '<label id="reboot-confirm" class="field schedule-warning" hidden><span><input type="checkbox" name="confirmReboot"> Allow the selected hosts to restart</span></label>',
     'Save schedule',async form=>{
       await api(plan?'/edit':'/plans',{id:plan?.id,revision:plan?.revision,reschedule:form.has('reschedule'),name:val(form,'name'),action:val(form,'action'),wall:val(form,'wall'),repeat:val(form,'repeat'),window:Number(val(form,'window')),
-        parallel:Number(val(form,'parallel')),scope:val(form,'scope'),distribution:val(form,'distribution'),group:val(form,'group'),site:val(form,'site'),env:val(form,'env'),
+        pilots:form.getAll('pilots'),dynamic:val(form,'scope')==='group' && val(form,'membership')==='dynamic',parallel:Number(val(form,'parallel')),scope:val(form,'scope'),distribution:val(form,'distribution'),group:val(form,'group'),site:val(form,'site'),env:val(form,'env'),
         packages:['reboot','trivy'].includes(val(form,'action'))?'':val(form,'packages'),all:form.has('all'),confirmReboot:form.has('confirmReboot'),targets:form.getAll('target')});
       dialog.close();
       await refresh();
       notify('Schedule saved.');
     });
   $('#group-picker').querySelectorAll('select').forEach(select=>{select.required=false;});
+  dialog.querySelector('[name=pilots]').dataset.initial=JSON.stringify(plan?.pilots ?? []);
+  if (plan?.membership) {
+    const fields=dialog.querySelector('form').elements;
+    fields.scope.value='group';
+    for (const key of ['group','site','env','distribution']) fields[key].value=plan.membership[key] || '';
+  }
   buildPicker(rebootHost ? [rebootHost.id] : plan?.targets.map(target=>target.id));
 }
 function updateStartFields(form) {
@@ -211,6 +218,11 @@ function updateCount() {
   const found=form.elements.scope.value==='group'
     ? info.inventory.filter(h=>matches(h,action)&&(!form.elements.distribution.value||h.distribution===form.elements.distribution.value)&&h.group===form.elements.group.value&&(!form.elements.site.value||h.site===form.elements.site.value)&&(!form.elements.env.value||h.env===form.elements.env.value))
     : [...form.querySelectorAll('[name="target"]:checked')].map(t=>hostsById.get(t.value));
+  const pilots=form.elements.pilots, previous=pilots.dataset.ready ? [...pilots.selectedOptions].map(o=>o.value) : JSON.parse(pilots.dataset.initial || '[]');
+  pilots.dataset.ready='true';
+  const allowPilot=!['trivy','reboot'].includes(action) && found.length>1 && !(form.elements.scope.value==='group' && form.elements.membership.value==='dynamic');
+  $('#pilot-picker').hidden=!allowPilot;
+  pilots.replaceChildren(...(allowPilot?found:[]).map(h=>new Option(h.name,h.id,false,previous.includes(h.id))));
   let missing=0, neverSeen=0, stale=0;
   for (const host of found) {
     const runner=registeredChannels.get(host.id)?.get(action==='reboot'?channel(host)[0]:action==='trivy'?'linux':action);
@@ -249,7 +261,7 @@ dialog.addEventListener('change',event=>{
   const target=event.target;
   if (['action','scope','distribution'].includes(target.name)) buildPicker();
   if (target.name==='reschedule') updateStartFields(target.form);
-  if (['target','group','site','env'].includes(target.name)) updateCount();
+  if (['target','group','site','env','membership'].includes(target.name)) updateCount();
 });
 dialog.addEventListener('close',()=>{if(focused?.isConnected) focused.focus();});
 dialog.addEventListener('submit',async event=>{
@@ -310,13 +322,17 @@ if (demo) {
   $('.context').innerHTML='<i></i>Sample data';
   $('.page-head p').textContent='Explore sample schedules and run results.';
 }
-refresh().then(()=>{
-  const hostId = new URLSearchParams(location.search).get('reboot');
+refresh().then(async()=>{
+  const params=new URLSearchParams(location.search), action=params.has('trivy')?'trivy':'reboot';
+  if (params.get('edit') && !demo && info?.canSchedule) {
+    planForm(await api('/plan?id='+encodeURIComponent(params.get('edit')))); return;
+  }
+  const hostId=params.get(action);
   if (!hostId || demo) return;
   if (!info?.canSchedule) return notify('You do not have permission to schedule a restart.');
   const host = hostsById.get(hostId);
-  if (!host || !matches(host,'reboot')) return notify('This host is unavailable for scheduling.');
-  planForm(undefined,host);
+  if (!host || !matches(host,action)) return notify('This host is unavailable for scheduling.');
+  planForm(undefined,host,action);
 }).catch(error=>notify(error.message));
 
 if (!demo) startAutoRefresh(()=>refresh(true));
