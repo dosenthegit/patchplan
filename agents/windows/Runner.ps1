@@ -1,7 +1,7 @@
 param([Parameter(Mandatory)][string]$Config, [switch]$InventoryOnly)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
-$agentVersion = '2.0.69'
+$agentVersion = '2.0.70'
 $script:runnerLog = $null
 $script:runnerStage = 'startup'
 
