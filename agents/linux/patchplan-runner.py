@@ -19,7 +19,7 @@ import tempfile
 import time
 from urllib import error, parse, request
 
-AGENT_VERSION = "2.0.70"
+AGENT_VERSION = "2.0.80"
 CONFIG = Path("/etc/patchplan-agent/runner.json")
 TRIVY_MANAGED = CONFIG.with_name("manage-trivy")
 STATE = Path("/var/lib/patchplan-agent")
@@ -369,8 +369,38 @@ def os_package_evidence():
 
     info = os_release()
     distro = info.get("ID", "")
-    evidence = {"distro": distro, "release": info.get("VERSION_ID", ""), "arch": os.uname().machine,
-                "state": "complete", "packages": []}
+    container = ""
+    detector = shutil.which("systemd-detect-virt")
+    if detector:
+        try:
+            detected = subprocess.run([detector, "--container"], capture_output=True, text=True, timeout=2)
+            if detected.returncode == 0 and detected.stdout.strip().lower() not in {"", "none"}:
+                value = detected.stdout.strip().lower()
+                container = value if value in {"lxc", "docker", "podman"} else "container"
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if not container:
+        for path in ("/run/systemd/container", "/proc/1/environ", "/proc/1/cgroup", "/proc/1/mountinfo", "/proc/self/mountinfo"):
+            try:
+                data = Path(path).read_bytes().decode("utf-8", "ignore").lower()
+            except OSError:
+                continue
+            if "lxc" in data:
+                container = "lxc"
+                break
+            if "podman" in data or Path("/run/.containerenv").exists():
+                container = "podman"
+                break
+            if "docker" in data or Path("/.dockerenv").exists():
+                container = "docker"
+                break
+            if "kubepods" in data or "containerd" in data or "crio" in data:
+                container = "container"
+                break
+    if not container and (Path("/proc/vz").exists() or Path("/proc/bc").exists()):
+        container = "container"
+    evidence = {"distro": distro, "release": info.get("VERSION_ID", ""), "arch": os.uname().machine, "runningKernel": os.uname().release,
+                "container": container, "state": "complete", "packages": []}
     try:
         if distro in {"debian", "ubuntu"}:
             records = output(["dpkg-query", "-W", "-f=${db:Status-Status}\t${Package}\t${Version}\t${Architecture}\t${source:Package}\t${source:Version}\n"])

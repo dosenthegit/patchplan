@@ -8,6 +8,9 @@ const date = new Intl.DateTimeFormat('en-GB',{dateStyle:'short',timeStyle:'short
 const displayTime = time=>time ? date.format(time) : '—';
 const statuses = {completed:'Completed',partial:'Partial results',unsupported:'Coverage unverified',failed:'Failed'};
 const severityLevels = ['CRITICAL','HIGH','MEDIUM','LOW','UNKNOWN'];
+const vendorSeverities = ['UNKNOWN','LOW','MEDIUM','HIGH','CRITICAL'];
+const assessmentLabels = {affected:'Affected',fixed:'Fixed',not_affected:'Not affected',under_investigation:'Under investigation',
+  will_not_fix:'Will not fix',fix_deferred:'Fix deferred',end_of_life:'End of life',unknown:'Not specified'};
 const tag = (label,tone)=>'<span class="tag '+tone+'"><i></i>'+escape(label)+'</span>';
 const table = (headers,rows)=>'<div class="table-wrap"><table><thead><tr>'+
   headers.map(header=>'<th scope="col">'+header+'</th>').join('')+'</tr></thead><tbody>'+rows+'</tbody></table></div>';
@@ -32,17 +35,30 @@ function hostStatus(host) {
     host.status==='failed'?'red':['partial','unsupported'].includes(host.status)?'amber':host.status==='completed'?'green':'neutral');
 }
 
+const scopeLabels = {
+  running:'Running kernel', 'other-kernel':'Other installed kernels',
+  build:'Kernel build/support packages', other:'Other packages', unknown:'Kernel status unknown'
+};
+let scopeFilter = null;
+
 function findings() {
   const report = snapshot.report;
   const text = search.trim().toLowerCase();
-  const matches = report.findings.filter(row=>(!severity || row.severity===severity) &&
+  const scope = scopeFilter ?? (report.scopeCounts?.running ? 'running' : '');
+  const matches = report.findings.filter(row=>(!scope || row.scope===scope) && (!severity || row.severity===severity) &&
     (!text || [row.id,row.package,row.title].some(value=>String(value ?? '').toLowerCase().includes(text))));
-  $('#finding-rows').innerHTML = matches.length ? table(['Severity','Finding','Package','Installed version','Fixed version'],matches.map(row=>{
+  $('#finding-rows').innerHTML = matches.length ? table(['Trivy severity','Vendor assessment','OS vendor severity','Finding','Package','Installed version','Fixed version','Scope'],matches.map(row=>{
     const params = new URLSearchParams({target:active,channel:'linux',q:row.package,advisory:'1'});
     const link = '<a class="text-btn" href="/patches?'+escape(params.toString())+'">'+escape(row.package)+'</a>';
+    const assessment=row.status || 'unknown';
+    const assessmentTone=assessment==='affected'?'red':['under_investigation','unknown','end_of_life'].includes(assessment)?'amber':'neutral';
+    const osSeverity=Number.isInteger(row.vendorSeverity)?vendorSeverities[row.vendorSeverity]:'—';
     return '<tr><td>'+tag(row.severity,['HIGH','CRITICAL'].includes(row.severity)?'red':row.severity==='MEDIUM'?'amber':'neutral')+
+      (row.severitySource?'<small>'+escape(row.severitySource)+'</small>':'')+'</td><td>'+tag(assessmentLabels[assessment] || 'Not specified',assessmentTone)+
+      (row.dataSource?'<small>'+escape(row.dataSource)+'</small>':'')+'</td><td>'+escape(osSeverity)+
+      (row.vendorName?'<small>'+escape(row.vendorName)+'</small>':'')+
       '</td><td><b>'+escape(row.id)+'</b><small>'+escape(row.title)+'</small></td><td>'+link+
-      '</td><td>'+escape(row.installed)+'</td><td>'+escape(row.fixed || '—')+'</td></tr>';
+      '</td><td>'+escape(row.installed)+'</td><td>'+escape(row.fixed || '—')+'</td><td>'+escape(scopeLabels[row.scope] || 'Unclassified')+'</td></tr>';
   }).join('')) : empty(report.findings.length?'No findings match the filters.':
     report.status==='completed'?'No OS package vulnerabilities were reported.':'No verified findings are available for this scan.');
 }
@@ -52,7 +68,7 @@ function render() {
   const report = snapshot.report;
   const list = snapshot.hosts.map(row=>'<tr><td><a class="text-btn" href="?host='+encodeURIComponent(row.id)+'">'+escape(row.name)+'</a>'+
     '<small>'+escape([row.site,row.env,row.group].filter(Boolean).join(' · '))+'</small></td><td>'+hostStatus(row)+'</td><td>'+displayTime(row.received)+
-    '</td><td>'+escape(row.status==='failed' || row.status==='unsupported' && !row.total ? '—' : row.total ?? '—')+'</td><td>'+displayTime(row.next)+'</td></tr>').join('');
+    '</td><td>'+escape(row.status==='failed' || row.status==='unsupported' && !row.total ? '—' : row.total ?? '—')+(row.runningCVEs==null?'':'<small>'+escape(row.runningCVEs)+' unique CVEs in running kernel</small>')+'</td><td>'+displayTime(row.next)+'</td></tr>').join('');
   $('#scan-content').innerHTML = panel('Linux hosts',list ? table(['Host','Trivy status','Last scan','Findings','Next scheduled scan'],list) :
     empty('Add a Linux host to start scanning.'))+(host ? panel(host.name,
       '<div class="filter-bar schedule-filters">'+hostStatus(host)+(snapshot.canScan && host.available ?
@@ -61,9 +77,19 @@ function render() {
         '<a class="button" href="/schedules?trivy='+encodeURIComponent(active)+'">Schedule scan</a>') : '')+'</div>'+
       (!isDemoMode() && !host.available?'<p class="inventory-notes">Update the Patchplan Linux agent to enable central scanning. The channel appears after the next agent poll.</p>':'')+
       (report?'<p class="inventory-notes">'+escape([report.os, lastScanLabel(report), report.reason].filter(Boolean).join(' · '))+'</p>'+
+        (report.container==='lxc' && report.runningKernel && report.runningKernel.endsWith('-pve') || report.runningKernel && report.runningKernel.endsWith('-pve') && report.runningKernelMatched===false?'<p class="inventory-notes">This environment uses a Proxmox host kernel that is not part of this package inventory. This scan covers packages inside the environment. Scan the Proxmox host separately to assess kernel vulnerabilities.</p>':
+          report.container?'<p class="inventory-notes">This container shares its host kernel. This scan covers packages inside the container. Scan the container host separately to assess kernel vulnerabilities.</p>':
+          report.runningKernel && report.runningKernelMatched===false?'<p class="notice warning">The running kernel version reported by this host does not match an installed kernel package in its inventory. Kernel findings are shown only for packages reported by this host and cannot be confirmed as running.</p>':'')+
+        (report.runningKernel?'<p class="inventory-notes">Running kernel at scan: ' +escape(report.runningKernel)+'</p>':'')+
+        (report.scopeCounts?'<p class="inventory-notes">'+escape(Object.entries(scopeLabels).map(([key,label])=>
+          label+' '+(report.scopeCounts[key] ?? 0)).join(' · '))+' unique CVEs per category</p>':'')+
         '<div class="filter-bar schedule-filters"><input type="search" id="finding-search" aria-label="Search findings" placeholder="Search CVE or package" value="'+escape(search)+'">'+
         '<select id="finding-severity" aria-label="Severity"><option value="">All severities</option>'+severityLevels.map(level=>
-          '<option'+(severity===level?' selected':'')+'>'+level+'</option>').join('')+'</select></div><div id="finding-rows"></div>' :
+          '<option'+(severity===level?' selected':'')+'>'+level+'</option>').join('')+'</select>'+
+        (report.scopeCounts?'<select id="finding-scope" aria-label="Finding scope"><option value="">All scopes</option>'+
+          Object.entries(scopeLabels).map(([key,label])=>'<option value="'+key+'"'+
+            ((scopeFilter ?? (report.scopeCounts.running?'running':''))===key?' selected':'')+'>'+label+'</option>').join('')+'</select>':'')+
+        '</div><div id="finding-rows"></div>' :
         empty('No scan report received yet.'))) : '');
   if (host && report) findings();
 }
@@ -113,6 +139,7 @@ if (isDemoMode()) {
     if (event.target.id==='finding-search') {search=event.target.value;findings();}
   });
   $('#scan-content').addEventListener('change',event=>{
+    if (event.target.id==='finding-scope') {scopeFilter=event.target.value;findings();}
     if (event.target.id==='finding-severity') {severity=event.target.value;findings();}
 
   });

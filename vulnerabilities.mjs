@@ -5,6 +5,7 @@ import { InputError } from './schedule.mjs';
 const hour = 3600000;
 const severities = ['CRITICAL','HIGH','MEDIUM','LOW','UNKNOWN'];
 const outcomes = ['completed','partial','unsupported','failed'];
+const vulnerabilityStatuses = ['affected','fixed','not_affected','under_investigation','will_not_fix','fix_deferred','end_of_life','unknown'];
 const safe = (value, size) => typeof value==='string' ? value.trim().slice(0,size) : '';
 
 export function vulnerabilities(db, central) {
@@ -53,17 +54,27 @@ export function vulnerabilities(db, central) {
       const row=get.get(host);
       if (!row?.lease || row.lease!==body.id || row.expires<=now) throw new InputError('The Trivy scan request expired.',409);
       const report=body.report;
-      if (!outcomes.includes(report?.status) || !Array.isArray(report.findings) || report.findings.length>300 ||
+      if (!outcomes.includes(report?.status) || !Array.isArray(report.findings) || report.findings.length>1500 ||
           !Number.isSafeInteger(report.total) || report.total<report.findings.length) throw new InputError('Invalid Trivy report.');
+      const scopes=['running','other-kernel','build','other','unknown'];
+      const scopeCounts=report.scopeCounts && Object.fromEntries(scopes.filter(scope=>
+        Number.isSafeInteger(report.scopeCounts[scope]) && report.scopeCounts[scope]>=0 && report.scopeCounts[scope]<=report.total
+      ).map(scope=>[scope,report.scopeCounts[scope]]));
       const findings=report.findings.filter(item=>item && typeof item==='object').map(item=>({
-        id:safe(item.id,96), package:safe(item.package,160),
+        scope:scopes.includes(item.scope)?item.scope:undefined, id:safe(item.id,96), package:safe(item.package,160),
         installed:safe(item.installed,120), fixed:safe(item.fixed,180),
-        severity:severities.includes(item.severity)?item.severity:'UNKNOWN', title:safe(item.title,240),
+        severity:severities.includes(item.severity)?item.severity:'UNKNOWN',
+        severitySource:safe(item.severitySource,40),
+        status:vulnerabilityStatuses.includes(item.status)?item.status:'unknown',
+        dataSource:safe(item.dataSource,80),
+        vendorName:safe(item.vendorName,40),
+        vendorSeverity:Number.isInteger(item.vendorSeverity)&&item.vendorSeverity>=0&&item.vendorSeverity<=4?item.vendorSeverity:null,
+        title:safe(item.title,240),
       })).filter(item=>item.id && item.package && item.installed);
       const status = report.status==='completed' && report.total>findings.length ? 'partial' : report.status;
       query('DELETE FROM trivy_input WHERE host=?').run(host);
       query(`UPDATE trivy_scan SET lease=NULL,expires=NULL,queued=NULL,received=?,result=?,next_due=? WHERE host=?`).run(
-        now,JSON.stringify({status,findings,total:report.total,os:safe(report.os,100),reason:safe(report.reason,200),source:report.source==='central'?'central':'host',
+        now,JSON.stringify({status,findings,scopeCounts,runningKernel:safe(report.runningKernel,160),container:['lxc','docker','podman','container'].includes(report.container)?report.container:'',runningKernelMatched:report.runningKernelMatched===true,total:report.total,os:safe(report.os,100),reason:safe(report.reason,200),source:report.source==='central'?'central':'host',
           packages:Number.isSafeInteger(report.packages)?report.packages:undefined}),
         row.interval ? now+row.interval*hour : null,host);
       return {accepted:true};
@@ -76,12 +87,12 @@ export function vulnerabilities(db, central) {
     },
     list(hosts, registered, removingHosts, now) {
       const rows = new Map(query(`SELECT host,available,last_seen,interval,queued,next_due,expires,received,
-        json_extract(result,'$.status') AS status,json_extract(result,'$.total') AS total FROM trivy_scan`).all().map(row=>[row.host,row]));
+        json_extract(result,'$.status') AS status,json_extract(result,'$.total') AS total, json_extract(result,'$.scopeCounts.running') AS runningCVEs FROM trivy_scan`).all().map(row=>[row.host,row]));
       return hosts.filter(host=>host.os==='Linux' && !removingHosts.has(host.id)).map(({id,name,site,env,group})=>{
         const row=rows.get(id);
         const active=row?.available===(central?2:1) && registered.get(id)>=row.last_seen;
         return {id,name,site,env,group,available:active,lastSeen:active?row.last_seen:null,
-          status:row?.status, received:row?.received, total:row?.total,
+          status:row?.status, received:row?.received, total:row?.total, runningCVEs:row?.runningCVEs,
           running:active && row.expires>now, queued:active && row.queued!=null, hours:row?.interval ?? 0, next:row?.next_due};
       });
     },

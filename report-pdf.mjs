@@ -98,7 +98,7 @@ export async function makeReportPdf(definition, inventory, packages, failures, d
     table('Reported findings by severity',[['Severity',57],['Host',78],['Advisory / package',162],['Installed',104],['Fixed in',106]],
       findings.map(row=>{
         const item=JSON.parse(row.value);
-        return [item.severity,names.get(row.host),item.id+' / '+item.package,item.installed,item.fixed || 'Unreported'];
+        return [item.severity,names.get(row.host),item.id+' / '+item.package+({running:' (running kernel)','other-kernel':' (other installed kernel)',build:' (kernel build package)',other:'',unknown:' (kernel status unknown)'}[item.scope] ?? ''),item.installed,item.fixed || 'Unreported'];
       }),findings[0]?.count ?? 0);
     line('Partial scans can omit findings. Failed, unsupported and missing scans have no verified finding count.',{color:slate});
   } else {
