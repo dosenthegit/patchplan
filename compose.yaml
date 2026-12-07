@@ -1,7 +1,7 @@
 services:
   workspace:
     build: .
-    image: "${PATCHPLAN_IMAGE:-patchplan:2.0.68-local}"
+    image: "${PATCHPLAN_IMAGE:-patchplan:2.0.69-local}"
     init: true
     ports:
       - "${PATCHPLAN_LISTEN_IP:-${PATCHMON_LISTEN_IP:-127.0.0.1}}:${PATCHPLAN_PORT:-${PATCHMON_PORT:-8087}}:3000"

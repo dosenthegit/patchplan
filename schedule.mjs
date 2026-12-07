@@ -68,6 +68,12 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
     const version=query('PRAGMA user_version').get().user_version;
     if (version < 1) db.exec(readFileSync(new URL('./drizzle/0003_schedule_management.sql', import.meta.url), 'utf8'));
     if (version < 2) db.exec(readFileSync(new URL('./drizzle/0007_job_reservations.sql', import.meta.url), 'utf8'));
+    const runColumns=new Set(query('PRAGMA table_info(schedule_run)').all().map(row=>row.name));
+    if (!runColumns.has('host_delay_minutes')) db.exec('ALTER TABLE schedule_run ADD COLUMN host_delay_minutes INTEGER NOT NULL DEFAULT 0');
+    const resultColumns=new Set(query('PRAGMA table_info(schedule_result)').all().map(row=>row.name));
+    if (!resultColumns.has('target_order')) db.exec('ALTER TABLE schedule_result ADD COLUMN target_order INTEGER NOT NULL DEFAULT 0');
+    const planColumns=new Set(query('PRAGMA table_info(schedule_plan)').all().map(row=>row.name));
+    if (!planColumns.has('host_delay_minutes')) db.exec('ALTER TABLE schedule_plan ADD COLUMN host_delay_minutes INTEGER NOT NULL DEFAULT 0');
   });
 
   function existingPlan(value) {
@@ -350,7 +356,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
     const inDistribution = host => !distros || (distros.get(host.id) ?? 'Unknown')===body.distribution;
     const name = text(body.name, 160);
     const action = body.action, wall = body.wall, repeat = body.repeat;
-    const window = body.window, parallel = body.parallel;
+    const window = body.window, parallel = body.parallel, hostDelay = body.hostDelay ?? existing?.host_delay_minutes ?? 0;
     requireValue(name && operations.includes(action), 'Enter a job name and action.');
     const needsStart = !existing || existing.next_due !== null || body.reschedule === true;
     const first = immediate ? now : needsStart && typeof wall === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(wall) ? wallToInstant(wall) : null;
@@ -358,6 +364,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
     requireValue(['once','daily','weekly'].includes(repeat), 'Select a valid recurrence.');
     requireValue(Number.isInteger(window) && window >= 5 && window <= 720, 'The start window must be 5–720 minutes.');
     requireValue(Number.isInteger(parallel) && parallel >= 1 && parallel <= 100, 'The concurrency limit must be 1–100.');
+    requireValue(Number.isInteger(hostDelay) && hostDelay >= 0 && hostDelay <= 1440, 'Host start delay must be between 0 and 1,440 minutes.');
     const packages = packageSelection(action, body.packages);
     requireValue(['reboot','trivy'].includes(action) || packages.length || body.all === true, 'Enter packages or KBs, or confirm that all available updates should be installed.');
     requireValue(action !== 'reboot' || !needsStart || body.confirmReboot === true, 'Confirm that the job may restart the hosts.');
@@ -385,13 +392,13 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
     requireValue(!body.dynamic || (body.scope==='group' && repeat!=='once'),'Dynamic membership requires a recurring group schedule.');
     const membership=body.dynamic?JSON.stringify({group:body.group,site:body.site,env:body.env,distribution:body.distribution || ''}):null;
     return [membership,JSON.stringify([...new Set(pilots)]),name,action,JSON.stringify(packages),JSON.stringify(snapshot),needsStart ? wall : existing.wall,
-      repeat,window,parallel,needsStart ? first : null];
+      repeat,window,parallel,hostDelay,needsStart ? first : null];
   }
 
   function addPlan(body, now, immediate = false) {
     const fields = planValues(body,now,undefined,immediate);
     const id = randomUUID();
-    query('INSERT INTO schedule_plan (id,membership,pilots,name,action,packages,targets,wall,repeat,window_minutes,parallel,next_due) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
+    query('INSERT INTO schedule_plan (id,membership,pilots,name,action,packages,targets,wall,repeat,window_minutes,parallel,host_delay_minutes,next_due) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)')
       .run(id,...fields);
     return { id };
   }
@@ -434,7 +441,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
       requireRevision(current,body.revision);
       const fields = planValues(body,now,current);
       const cancelled = fields.at(-1) === null ? current.cancelled : 0;
-      query(`UPDATE schedule_plan SET membership=?,pilots=?,name=?,action=?,packages=?,targets=?,wall=?,repeat=?,window_minutes=?,parallel=?,
+      query(`UPDATE schedule_plan SET membership=?,pilots=?,name=?,action=?,packages=?,targets=?,wall=?,repeat=?,window_minutes=?,parallel=?,host_delay_minutes=?,
         next_due=?,cancelled=?,revision=revision+1 WHERE id=?`).run(...fields,cancelled,current.id);
       return {id:current.id};
     });
@@ -478,14 +485,15 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
           const openStart = nextDue(plan.wall,plan.repeat,now-duration);
           if (openStart>plan.next_due && openStart<=now) starts.push(openStart);
         }
-        const insert = query('INSERT INTO schedule_result (run_id,host,hostname,channel,state,finished) VALUES (?,?,?,?,?,?)');
+        const insert = query('INSERT INTO schedule_result (run_id,host,hostname,channel,state,finished,target_order) VALUES (?,?,?,?,?,?,?)');
         for (const dueAt of starts) {
           const run = randomUUID(), deadline = dueAt+duration;
-          query('INSERT INTO schedule_run (id,plan_id,due,deadline,name,action,packages,parallel) VALUES (?,?,?,?,?,?,?,?)')
-            .run(run,plan.id,dueAt,deadline,plan.name,plan.action,plan.packages,plan.parallel);
+          query('INSERT INTO schedule_run (id,plan_id,due,deadline,name,action,packages,parallel,host_delay_minutes) VALUES (?,?,?,?,?,?,?,?,?)')
+            .run(run,plan.id,dueAt,deadline,plan.name,plan.action,plan.packages,plan.parallel,plan.host_delay_minutes);
           if (pilots.length) query('INSERT INTO pilot_gate VALUES(?,?)').run(run,'pending');
-          for (const target of targets) {
-            insert.run(run,target.id,target.name,target.channel,pilotMissing?'action':deadline>now?'waiting':'missed',deadline>now&&!pilotMissing?null:now);
+          const orderedTargets=[...targets.filter(target=>pilots.includes(target.id)),...targets.filter(target=>!pilots.includes(target.id))];
+          for (const [targetOrder,target] of orderedTargets.entries()) {
+            insert.run(run,target.id,target.name,target.channel,pilotMissing?'action':deadline>now?'waiting':'missed',deadline>now&&!pilotMissing?null:now,targetOrder);
             if (pilots.includes(target.id)) query('INSERT INTO schedule_pilot VALUES(?,?)').run(run,target.id);
             if (pilotMissing) query("UPDATE schedule_result SET report=? WHERE run_id=? AND host=?").run(JSON.stringify({message:'Rollout paused because a pilot host is unavailable.'}),run,target.id);
           }
@@ -522,6 +530,8 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
         SELECT q.run_id,r.action,r.packages,r.deadline FROM schedule_result q
         JOIN schedule_run r ON r.id=q.run_id
         WHERE q.host=? AND q.channel=? AND q.state='waiting' AND r.deadline>?
+          AND (r.host_delay_minutes=0 OR NOT EXISTS (SELECT 1 FROM schedule_result earlier WHERE earlier.run_id=q.run_id AND earlier.target_order<q.target_order AND earlier.started IS NULL))
+          AND (r.host_delay_minutes=0 OR q.target_order=0 OR COALESCE((SELECT MAX(earlier.started) FROM schedule_result earlier WHERE earlier.run_id=q.run_id AND earlier.target_order<q.target_order),0)+r.host_delay_minutes*60000<=?)
           AND (EXISTS(SELECT 1 FROM schedule_pilot p WHERE p.run_id=r.id AND p.host=q.host)
             OR NOT EXISTS(SELECT 1 FROM pilot_gate g WHERE g.run_id=r.id AND g.state<>'released'))
           AND NOT EXISTS (SELECT 1 FROM schedule_result active WHERE active.host=q.host
@@ -529,7 +539,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
           AND (SELECT count(*) FROM schedule_result active WHERE active.run_id=q.run_id
             AND (active.state IN ('running','unknown') OR (active.state='waiting' AND active.reservation_expires>?))) < r.parallel
         ORDER BY r.due,r.id LIMIT 1
-      `).get(host,channel,now,now,now);
+      `).get(host,channel,now,now,now,now);
   }
 
   function poll(runner, now, body) {
@@ -625,7 +635,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
       packages:JSON.parse(row.packages), targetCount:planTargets(row).length, targets:undefined
     }));
     const runners = listRunners();
-    const runs = query(`SELECT r.id,r.plan_id,r.due,r.deadline,r.name,r.action,(SELECT count(*) FROM schedule_pilot p WHERE p.run_id=r.id) AS pilotCount,(SELECT state FROM pilot_gate g WHERE g.run_id=r.id) AS gateState,(SELECT count(*) FROM schedule_result WHERE run_id=r.id) AS total,
+    const runs = query(`SELECT r.id,r.plan_id,r.due,r.deadline,r.name,r.action,(SELECT count(*) FROM schedule_pilot p WHERE p.run_id=r.id) AS pilotCount,(SELECT state FROM pilot_gate g WHERE g.run_id=r.id) AS gateState,(SELECT count(*) FROM schedule_result WHERE run_id=r.id) AS total,r.host_delay_minutes AS hostDelayMinutes,
       (SELECT count(*) FROM schedule_result WHERE run_id=r.id AND state='waiting') AS waiting,
       (SELECT count(*) FROM schedule_result WHERE run_id=r.id AND state='running') AS running,
       (SELECT count(*) FROM schedule_result WHERE run_id=r.id AND state IN ('installed','verified','noop','scanned')) AS done,

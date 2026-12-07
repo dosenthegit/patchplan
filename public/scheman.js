@@ -79,12 +79,12 @@ function render() {
     const cancellable = !p.cancelled && (p.next_due || p.waiting);
     const controls = !info.canSchedule?'':button('Edit','edit',p.id)+(cancellable?button('Cancel','cancel',p.id):'')+button('Delete','delete',p.id);
     return '<tr><td><b>'+e(p.name)+'</b><small>'+e(actions[p.action])+'</small></td><td>'+(p.action==='trivy'?'OS packages':p.action==='reboot'?'Restart':e(p.packages.join(', ') || 'All updates'))+
-      '</td><td>'+button(hostsLabel(p.targetCount),'targets',p.id)+'</td><td>'+e(recurrence[p.repeat])+'</td><td>'+time(p.next_due)+'</td><td>'+p.window_minutes+' min · '+p.parallel+' concurrent</td><td>'+status+
+      '</td><td>'+button(hostsLabel(p.targetCount),'targets',p.id)+'</td><td>'+e(recurrence[p.repeat])+'</td><td>'+time(p.next_due)+'</td><td>'+p.window_minutes+' min · '+p.parallel+' concurrent · '+(p.host_delay_minutes||0)+' min between hosts</td><td>'+status+
       '</td><td><div class="actions">'+controls+'</div></td></tr>';
   }).join('');
   const runs = info.runs.map(r=>{
     const state = r.gateState==='paused'?'paused':r.gateState==='pending'?'pilot':r.running?'running':r.waiting?'waiting':r.cancelled===r.total?'cancelled':r.issues?'issues':'finished';
-    return '<tr><td><b>'+e(r.name)+'</b><small>'+e(actions[r.action])+(r.pilotCount?' · Pilot verification required':'')+'</small></td><td>'+time(r.due)+'</td><td>'+time(r.deadline)+
+    return '<tr><td><b>'+e(r.name)+'</b><small>'+e(actions[r.action])+(r.pilotCount?' · Pilot verification required':'')+(r.hostDelayMinutes?' · '+r.hostDelayMinutes+' min between host starts':'')+'</small></td><td>'+time(r.due)+'</td><td>'+time(r.deadline)+
     '</td><td>'+r.done+' / '+r.total+'</td><td>'+r.waiting+'</td><td>'+r.running+'</td><td>'+r.issues+
     '</td><td>'+tag(...planStates[state])+'</td><td>'+button('View host results','run',r.id)+'</td></tr>';
   }).join('');
@@ -148,6 +148,7 @@ function planForm(plan, rebootHost = null, presetAction = 'reboot') {
     field('Recurrence',combo('repeat',Object.entries(recurrence),plan?.repeat))+
     field('Start window (minutes)','<input type="number" name="window" min="5" max="720" value="'+(plan?.window_minutes??60)+'" required>')+
     field('Maximum concurrent hosts','<input type="number" name="parallel" min="1" max="100" value="'+(plan?.parallel??1)+'" required>')+
+    field('Delay between host starts (minutes)','<input type="number" name="hostDelay" min="0" max="1440" value="'+(plan?.host_delay_minutes??0)+'" required>')+
     '<div id="schedule-distribution">'+field('Distribution',combo('distribution',[
       ['','All distributions'],...unique(available.map(h=>h.distribution).filter(Boolean)).map(value=>[value,value])
     ]))+'</div>'+
@@ -165,7 +166,7 @@ function planForm(plan, rebootHost = null, presetAction = 'reboot') {
     '<label id="reboot-confirm" class="field schedule-warning" hidden><span><input type="checkbox" name="confirmReboot"> Allow the selected hosts to restart</span></label>',
     'Save schedule',async form=>{
       await api(plan?'/edit':'/plans',{id:plan?.id,revision:plan?.revision,reschedule:form.has('reschedule'),name:val(form,'name'),action:val(form,'action'),wall:val(form,'wall'),repeat:val(form,'repeat'),window:Number(val(form,'window')),
-        pilots:form.getAll('pilots'),dynamic:val(form,'scope')==='group' && val(form,'membership')==='dynamic',parallel:Number(val(form,'parallel')),scope:val(form,'scope'),distribution:val(form,'distribution'),group:val(form,'group'),site:val(form,'site'),env:val(form,'env'),
+        pilots:form.getAll('pilots'),dynamic:val(form,'scope')==='group' && val(form,'membership')==='dynamic',parallel:Number(val(form,'parallel')),hostDelay:Number(val(form,'hostDelay')),scope:val(form,'scope'),distribution:val(form,'distribution'),group:val(form,'group'),site:val(form,'site'),env:val(form,'env'),
         packages:['reboot','trivy'].includes(val(form,'action'))?'':val(form,'packages'),all:form.has('all'),confirmReboot:form.has('confirmReboot'),targets:form.getAll('target')});
       dialog.close();
       await refresh();

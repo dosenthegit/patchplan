@@ -770,3 +770,17 @@ test('existing Trivy intervals migrate once and retain their next due time',t=>{
   assert.equal(plans[0].next_due,f.time()+minute);
   assert.equal(f.db.prepare('SELECT interval FROM trivy_scan').get().interval,0);
 });
+
+test('host start delay applies to every scheduled rollout',t=>{
+  const f=setup(t), one=f.register('one','windows-update'), two=f.register('two','windows-update');
+  f.api('schedule/plans',{name:'Staggered patch',action:'windows-update',targets:['one','two'],window:60,
+    parallel:2,hostDelay:10,wall:wallTime(f.time()+minute),repeat:'once',scope:'selected',all:true});
+  f.advance(minute);
+  const first=f.poll(one);
+  assert.ok(first);
+  assert.equal(f.poll(two),null);
+  assert.equal(f.claim(one,first),true);
+  assert.equal(f.poll(two),null);
+  f.advance(10*minute);
+  assert.ok(f.poll(two));
+});
