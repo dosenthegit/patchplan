@@ -124,7 +124,10 @@ jobs:
           docker exec "$runner" /usr/local/bin/trivy --version
           expected_agent="Patchplan Go agent $(node -p "require('./package.json').version")"
           [[ "$(docker exec "$runner" /app/agents/go/build/patchplan-agent-linux-amd64 --version)" == "$expected_agent" ]]
-          [[ "$(docker exec "$runner" /app/agents/go/build/patchplan-agent-linux-arm64 --version)" == "$expected_agent" ]]
+          # The publish runner is amd64. Inspect the packaged ARM64 ELF without executing it.
+          docker exec "$runner" test -x /app/agents/go/build/patchplan-agent-linux-arm64
+          docker exec "$runner" cat /app/agents/go/build/patchplan-agent-linux-arm64 |
+            python3 -c 'import struct, sys; data = sys.stdin.buffer.read(); sys.exit(0 if len(data) >= 64 and data[:6] == b"\x7fELF\x02\x01" and struct.unpack_from("<H", data, 18)[0] == 183 else "Expected a 64-bit AArch64 ELF agent.")'
           docker exec "$runner" sh -c 'test -s "$SSL_CERT_FILE"'
           docker exec "$runner" sh -c 'test -s /app/LICENSE && test -s /app/licenses/trivy/LICENSE && test -s /app/licenses/trivy/NOTICE'
           docker exec -i "$runner" node --input-type=module < scripts/container-smoke.mjs
