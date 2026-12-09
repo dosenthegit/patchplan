@@ -8,7 +8,7 @@ const actions = {linux:'Linux · package updates','windows-update':'Windows Upda
 const recurrence = {once:'One time',daily:'Daily',weekly:'Weekly'};
 const states = {
   scanned:['Scan completed','green'], waiting:['Waiting','neutral'], running:['Started','blue'], installed:['Installed','green'], verified:['Restart verified','green'],
-  failed:['Failed','red'], action:['Action required','amber'], unknown:['Result unconfirmed','red'],
+  failed:['Failed','red'], action:['Action required','amber'], unknown:['Verification pending','amber'],
   missed:['Start window missed','amber'], cancelled:['Cancelled','neutral'], noop:['No updates available','neutral']
 };
 const planStates = {
@@ -107,12 +107,27 @@ async function results(run, requestedPage, background = false) {
     '<select name="state" aria-label="Result status">'+options(resultFilters,resultGroup)+'</select><button class="button" type="submit">Apply filters</button></form>';
   const lines = rows.map(r=>{
     const [label,tone] = states[r.state] || [r.state,'neutral'];
-    const detail = r.report ? '<details><summary>View details</summary><pre>'+e(r.report.message)+(r.report.operatorNote?' '+e(r.report.operatorNote):'')+(r.report.installed?'\n\n'+e(r.report.installed):'')+'</pre></details>' : '—';
+    const verification = r.state==='unknown' ? '<p class="inventory-notes">'+e(r.verification==='fresh'?
+      'Fresh complete inventory received · '+time(r.inventory_received)+' · '+r.inventory_total+' updates reported. Review this evidence before releasing the host.':
+      r.verification==='failed'?'The latest inventory scan failed · '+time(r.inventory_scan_error_at)+' · '+(r.inventory_scan_error || 'No scan details reported')+'. Queue another inventory scan.':
+      r.verification==='scanning'?'Scan requested · awaiting report · '+time(r.inventory_scan_started_at)+' · waiting for its report. Queue another scan if this request times out.':
+      r.verification==='incomplete'?'The latest status scan is incomplete. Do not release or retry from partial evidence.':
+      r.verification==='requested'?'Inventory scan queued · waiting for the agent to report inventory.':
+      'No fresh status scan is available after this interruption.')+'</p>' : '';
+    const detail = (r.report ? '<details><summary>View job result</summary><pre>'+e(r.report.message)+
+      (r.report.operatorNote?' '+e(r.report.operatorNote):'')+'</pre>'+
+      (r.report.installed?'<b>Package changes</b><pre>'+e(r.report.installed)+'</pre>':'')+
+      (['linux','windows-update','winget'].includes(r.channel) && r.action!=='reboot' && r.action!=='trivy'?
+        '<b>Package manager output</b>'+(r.report.packageOutput?'<pre>'+e(r.report.packageOutput)+'</pre>':
+          '<p>No package manager output was reported for this run.</p>'):'')+'</details>' : '—')+verification;
     return '<tr><td><b>'+e(r.hostname)+'</b></td><td>'+tag(label,tone)+(r.report?.reboot?' '+tag('Restart required','amber'):'')+
       '</td><td>'+time(r.started)+'</td><td>'+time(r.finished)+'</td><td class="schedule-results">'+detail+
       (r.blocking_id?'<div class="schedule-action"><small>Blocked by '+e(r.blocking_name)+' · '+e(states[r.blocking_state][0])+'</small>'+
       button('View blocking run','run',r.blocking_id)+'</div>':'')+
-      (info.canSchedule && ['running','unknown'].includes(r.state)?'<div class="schedule-action">'+
+      (info.canSchedule && r.state==='unknown' && r.canRescan && r.verification!=='fresh'?'<div class="schedule-action">'+
+      '<button class="text-btn" type="button" data-rescan-host="'+e(r.host)+'" data-rescan-channel="'+e(r.channel)+'">'+
+      (['requested','scanning'].includes(r.verification)?'Queue inventory scan again':'Queue inventory scan')+'</button></div>':'')+
+      (info.canSchedule && (r.state==='running' || r.state==='unknown' && r.verification==='fresh')?'<div class="schedule-action">'+
       '<button class="text-btn" type="button" data-run-id="'+e(r.run_id)+'" data-release="'+e(r.host)+'" data-expected-state="'+r.state+'">Release after verification</button></div>':'')+'</td></tr>';
   }).join('');
   $('#run-results').innerHTML = panel('Host results',e(name || 'Run'),filters+(lines
@@ -305,9 +320,14 @@ document.addEventListener('click',async event=>{
     }
     if ('run' in control.dataset) {await results(control.dataset.run,0);$('#run-results').scrollIntoView({block:'start'});}
     if ('page' in control.dataset) await results(currentRun,Number(control.dataset.page));
+    if ('rescanHost' in control.dataset) {
+      await api('/inventory/rescan',{host:control.dataset.rescanHost,channel:control.dataset.rescanChannel});
+      notify('Inventory scan request refreshed. The agent will run it on its next contact.');
+      await results(currentRun,resultPage);
+    }
     if ('release' in control.dataset) {
       const run=control.dataset.runId, host=control.dataset.release, state=control.dataset.expectedState;
-      open('Release host','Confirm that the agent is idle, no patch process is still running and no maintenance restart is pending.',
+      open('Release host',state==='unknown'?'A fresh complete inventory is available. Review it and confirm that the host is idle and has no pending restart.':'Confirm that the agent is idle, no patch process is still running and no maintenance restart is pending.',
         '<label class="check-inline"><input type="checkbox" name="verifiedIdle" required> I verified that this host is safe to release</label>',
         'Release host',async form=>{
           await api('/release',{id:run,host,state,confirmed:form.has('verifiedIdle')});

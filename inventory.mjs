@@ -69,6 +69,11 @@ export function normalizeInventory(raw) {
   };
 }
 
+export const inventoryMaxAge = 12 * 3600000;
+export const completeInventory = (row, now) => Boolean(row?.active && row.after_patch &&
+  row.received > 0 && now - row.received <= inventoryMaxAge && row.update_state === 'ok' &&
+  !row.truncated && row.scan_error_at == null);
+
 export const inventoryChangingStates = "'installed','verified','action','failed','noop'";
 
 const distributions = [
@@ -96,7 +101,8 @@ export const distributionReport = `SELECT json_extract(d.payload,'$.system.os') 
   ORDER BY d.received DESC, d.channel LIMIT 1`;
 
 export function inventories(db, listHosts, now, registeredRunners) {
-  const summarySql = `SELECT i.host,i.channel,i.received,i.update_state,i.total,
+  const summarySql = `SELECT i.host,i.channel,i.received,i.update_state,i.total,i.scan_error,i.scan_error_at,i.scan_started_at,i.scan_requested,
+    json_extract(i.payload,'$.truncated') AS truncated,
     json_extract(i.payload,'$.system.os') AS os, json_extract(i.payload,'$.system.version') AS version,
     r.host IS NOT NULL AND r.last_seen IS NOT NULL AND r.last_seen >= i.received AS active,
     NOT EXISTS (SELECT 1 FROM schedule_result q WHERE q.host=i.host AND q.channel=i.channel
@@ -111,11 +117,16 @@ export function inventories(db, listHosts, now, registeredRunners) {
     host.id,hostDistribution(host.os,distributionName.get(host.id,host.os).name)
   ]));
   const registrations = db.prepare(registeredRunners);
-  const get = db.prepare('SELECT host,channel,received,payload,scan_requested FROM runner_inventory WHERE host=? ORDER BY received DESC,channel');
-  const last = db.prepare('SELECT received,update_state,scan_requested FROM runner_inventory WHERE host=? AND channel=?');
+  const get = db.prepare('SELECT host,channel,received,update_state,payload,scan_requested,scan_error,scan_error_at,scan_started_at,scan_offered_at FROM runner_inventory WHERE host=? ORDER BY received DESC,channel');
+  const last = db.prepare('SELECT received,update_state,scan_requested,scan_error,scan_error_at,scan_attempt FROM runner_inventory WHERE host=? AND channel=?');
   const packageSnapshot = db.prepare("SELECT json_type(payload,'$.repoPackages') AS type, json_extract(payload,'$.packageComparison') AS comparison FROM runner_inventory WHERE host=? AND channel=?");
-  const save = db.prepare(`INSERT INTO runner_inventory (host,channel,received,update_state,total,payload) VALUES(?,?,?,?,?,?)
-    ON CONFLICT(host,channel) DO UPDATE SET received=excluded.received,update_state=excluded.update_state,total=excluded.total,payload=excluded.payload,scan_requested=NULL`);
+  const save = db.prepare(`INSERT INTO runner_inventory (host,channel,received,update_state,total,payload,scan_requested,scan_error,scan_error_at,scan_started_at) VALUES(?,?,?,?,?, ?,NULL,NULL,NULL,NULL)
+    ON CONFLICT(host,channel) DO UPDATE SET received=excluded.received,update_state=excluded.update_state,total=excluded.total,payload=excluded.payload,scan_requested=NULL,scan_error=NULL,scan_error_at=NULL,scan_started_at=NULL,scan_attempt=NULL,scan_offered_at=NULL`);
+  const saveScanFailure = db.prepare(`INSERT INTO runner_inventory (host,channel,received,update_state,total,payload,scan_requested,scan_error,scan_error_at,scan_started_at)
+    VALUES(?,? ,?,'error',0,?,NULL,?,?,NULL) ON CONFLICT(host,channel) DO UPDATE SET
+      update_state=CASE WHEN runner_inventory.received=0 AND runner_inventory.update_state='unknown' THEN 'error' ELSE runner_inventory.update_state END,
+      payload=CASE WHEN runner_inventory.received=0 AND runner_inventory.update_state='unknown' THEN excluded.payload ELSE runner_inventory.payload END,
+      scan_requested=NULL,scan_error=excluded.scan_error,scan_error_at=excluded.scan_error_at,scan_started_at=NULL,scan_attempt=NULL,scan_offered_at=NULL`);
   const saveBoot = db.prepare(`INSERT INTO host_boot (host,boot) VALUES (?,?)
     ON CONFLICT(host) DO UPDATE SET boot=MAX(host_boot.boot,excluded.boot)`);
   const completed = db.prepare(`SELECT MAX(finished) AS finished FROM schedule_result
@@ -123,7 +134,8 @@ export function inventories(db, listHosts, now, registeredRunners) {
   return {
     due(runner, time, request) {
       const row = last.get(runner.host,runner.channel);
-      if (!row || row.scan_requested != null) return true;
+      if (!row || row.scan_requested != null || row.scan_attempt != null) return true;
+      if (row.scan_error_at != null) return time-row.scan_error_at >= 3600000;
       if (row.update_state==='ok' && (request.wantRepoPackages === true || request.wantInstalledPackages === true)) {
         const packageData = packageSnapshot.get(runner.host,runner.channel);
         if (request.wantRepoPackages === true && !packageData.type ||
@@ -148,6 +160,17 @@ export function inventories(db, listHosts, now, registeredRunners) {
       const boot = snapshot.system.boot;
       if (boot > 0 && boot <= time) saveBoot.run(runner.host,boot);
     },
+    fail(runner, message, time) {
+      const previous=get.all(runner.host).find(row=>row.channel===runner.channel);
+      const failure=message.trim().slice(0, 1000) || 'The agent could not complete the package inventory scan.';
+      const payload=previous && !(previous.received===0 && previous.update_state==='unknown') ? previous.payload :
+        JSON.stringify({system:{},updates:[],repos:[],notes:[],updateState:'error',repoState:'error'});
+      saveScanFailure.run(runner.host,runner.channel,previous?.received ?? time,payload,failure,time);
+    },
+    patchReady(runner, time) {
+      const row=hostSummary.all(runner.host).find(item=>item.channel===runner.channel);
+      return completeInventory(row,time);
+    },
     distributionByHost,
     hostSummary(id) { return hostSummary.all(id); },
     list() {
@@ -155,7 +178,8 @@ export function inventories(db, listHosts, now, registeredRunners) {
       const hosts = listHosts().map(({id,name,os,site,env,group})=>({id,name,os,site,env,group,distribution:distros.get(id) ?? 'Unknown'}));
       const {details,serverTime} = this.dashboard({rollout:true});
       const coverage = Object.fromEntries(details.map(row=>[row.id,{status:row.status,complete:row.complete,issues:row.inventoryIssues}]));
-      return { hosts, coverage, snapshots:summary.all().map(({host,channel,received,update_state,total,active,after_patch})=>({host,channel,received,update_state,total,active,after_patch})), serverTime };
+      return { hosts, coverage, snapshots:summary.all().map(({host,channel,received,update_state,total,active,after_patch,scan_error,scan_error_at,scan_started_at})=>
+        ({host,channel,received,update_state,total,active,after_patch,scanError:scan_error,scanErrorAt:scan_error_at,scanStartedAt:scan_started_at})), serverTime };
     },
     dashboard({ report = false, rollout = false, channel } = {}) {
       const serverTime = now();
@@ -182,13 +206,13 @@ export function inventories(db, listHosts, now, registeredRunners) {
         versions.get(key).count++;
 
         const expected = new Set([channel ?? required, ...(registered.get(host.id) ?? []).filter(validChannel).map(row => row.channel)]);
-        const fresh = active.filter(row => row.after_patch && serverTime-row.received <= 12*3600000);
-        const offerReports = active.filter(row => ['ok','partial'].includes(row.update_state) &&
-          (!row.after_patch || serverTime-row.received <= 12*3600000));
-        const offers = offerReports.reduce((sum,row) => sum + row.total,0);
-        const awaitingScan = offerReports.some(row => !row.after_patch && row.total > 0);
-        const current = [...expected].every(channel => fresh.some(row =>
-          row.channel === channel && row.update_state === 'ok'));
+        const fresh = active.filter(row => completeInventory(row,serverTime));
+        const offerReports = active.filter(row => row.received > 0 && ['ok','partial'].includes(row.update_state) &&
+          (!row.after_patch || serverTime-row.received <= inventoryMaxAge));
+        const offers = offerReports.reduce((sum,row) => sum+row.total,0);
+        const currentOffers = fresh.reduce((sum,row) => sum+row.total,0);
+        const awaitingScan = offerReports.some(row => row.total > 0 && !completeInventory(row,serverTime));
+        const current = [...expected].every(channel => fresh.some(row => row.channel===channel));
         const status = offers ? 'pending' : current ? 'clear' : 'unknown';
         stats.total++;
         if (!current) stats.incomplete++;
@@ -196,14 +220,21 @@ export function inventories(db, listHosts, now, registeredRunners) {
         if (awaitingScan) stats.awaitingScan++;
         stats[status]++;
         if (report || rollout) details.push({ id:host.id, name:host.name, os:host.os, osName:name, version,
-          site:host.site, env:host.env, group:host.group, ...(distros ? {distribution:distros.get(host.id)} : {}), status, offers, awaitingScan, received:active[0]?.received,
-          complete:current, channels:fresh.filter(row => ['ok','partial'].includes(row.update_state)).map(row=>row.channel),
+          site:host.site, env:host.env, group:host.group, ...(distros ? {distribution:distros.get(host.id)} : {}), status, offers, currentOffers, awaitingScan, received:active[0]?.received,
+          complete:current, channels:fresh.map(row=>row.channel),
           ...(rollout ? {
+            inventoryEvidence:[...expected].map(channel=>{
+              const row=active.find(scan=>scan.channel===channel);
+              return {channel,received:row?.received || null,current:completeInventory(row,serverTime)};
+            }),
             inventoryIssues:[...expected].flatMap(channel=>{
               const row = active.find(scan=>scan.channel===channel);
               if (!row) return [{channel,reason:'No report'}];
-              if (serverTime-row.received>12*3600000) return [{channel,reason:'Stale report'}];
+              if (row.scan_error_at!=null) return [{channel,reason:'Scan failed · '+row.scan_error}];
+              if (!row.received) return [{channel,reason:row.scan_requested!=null?'Inventory scan queued':'No report'}];
+              if (serverTime-row.received>inventoryMaxAge) return [{channel,reason:'Stale report'}];
               if (!row.after_patch) return [{channel,reason:'New scan required after maintenance'}];
+              if (row.truncated) return [{channel,reason:'Limited inventory report'}];
               return row.update_state==='ok' ? [] : [{channel,reason:({
                 partial:'Partial results', error:'Scan failed', unsupported:'Unsupported'
               })[row.update_state] ?? 'Incomplete scan'}];
@@ -211,7 +242,7 @@ export function inventories(db, listHosts, now, registeredRunners) {
             reportedOsVersion:active.find(row=>row.version)?.version ?? '',
             reportedOsName:active.find(row=>row.version)?.os ?? info?.os ?? '',
             cleanScans:Object.fromEntries(fresh.filter(row=>row.update_state==='ok' && row.total===0).map(row=>[row.channel,row.received])),
-            scanFailed:active.some(row=>serverTime-row.received <= 12*3600000 && ['error','unsupported'].includes(row.update_state)),
+            scanFailed:active.some(row=>row.scan_error_at!=null || serverTime-row.received <= 12*3600000 && ['error','unsupported'].includes(row.update_state)),
           } : {}) });
 
       }
@@ -226,7 +257,8 @@ export function inventories(db, listHosts, now, registeredRunners) {
       if (!host) return null;
       return {
         host:{id:host.id,name:host.name,os:host.os,site:host.site,env:host.env,group:host.group},
-        snapshots:get.all(id).map(row=>({channel:row.channel, received:row.received, scanRequested:row.scan_requested, ...JSON.parse(row.payload)})), serverTime:now()
+        snapshots:get.all(id).map(row=>({channel:row.channel, received:row.received, scanRequested:row.scan_requested,scanStartedAt:row.scan_started_at,scanOfferedAt:row.scan_offered_at,
+          scanError:row.scan_error,scanErrorAt:row.scan_error_at,...JSON.parse(row.payload)})), serverTime:now()
       };
     }
   };

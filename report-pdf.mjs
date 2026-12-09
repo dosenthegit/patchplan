@@ -1,17 +1,18 @@
 import { timeZone } from './timezone.mjs';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 
-const labels = { pending:'Updates reported', clear:'No updates reported', unknown:'Incomplete inventory' };
+const labels = { pending:'Updates reported', clear:'No updates reported', unknown:'Inventory needs attention' };
 const limit = 500;
 const ink = rgb(.08,.15,.22);
 const teal = rgb(.01,.34,.30);
 const slate = rgb(.27,.34,.41);
 const pale = rgb(.93,.96,.96);
 
-const stamp = value => value ? new Intl.DateTimeFormat('en-GB',{ dateStyle:'medium',timeStyle:'short',timeZone }).format(value) : 'Unavailable';
+const dateFormat = new Intl.DateTimeFormat('en-GB',{ dateStyle:'medium',timeStyle:'short',timeZone });
+const stamp = value => value ? dateFormat.format(value) : 'Unavailable';
 const scopeLabel = { os:'OS',site:'Site',env:'Environment',group:'Host group',distribution:'Distribution' };
 const channelLabel = { linux:'Linux packages','windows-update':'Windows Update',winget:'WinGet',reboot:'Restart' };
-const outcomeLabel = {failed:'Failed',action:'Action required',unknown:'Unconfirmed result',missed:'Missed start window'};
+const outcomeLabel = {failed:'Failed',action:'Action required',unknown:'Verification pending',missed:'Missed start window'};
 
 export async function makeReportPdf(definition, inventory, packages, failures, differences, vulnerability) {
   const winget=definition.kind==='winget';
@@ -89,18 +90,18 @@ export async function makeReportPdf(definition, inventory, packages, failures, d
     const names=new Map(hosts.map(host=>[host.id,host.name]));
     line('Latest recorded Linux OS package scans. Scan times show the age of the evidence.');
     const statuses={completed:'Completed',partial:'Partial',failed:'Failed',unsupported:'Unsupported'};
-    table('Scan coverage',[['Host',100],['Last scan',100],['Status',75],['Findings',52],['Scan notes',180]],
+    table('Scan coverage',[['Host',100],['Last scan',100],['Status',75],['Findings',52],['CVEs',48],['Scan notes',132]],
       hosts.slice(0,limit).map(host=>{
         const scan=byHost.get(host.id);
         const usable=['completed','partial'].includes(scan?.status);
-        return [host.name,stamp(scan?.received),statuses[scan?.status] || 'No scan',usable?scan.total:'—',scan?.reason];
+        return [host.name,stamp(scan?.received),statuses[scan?.status] || 'No scan',usable?scan.total:'—',usable?(scan.uniqueCves ?? '—'):'—',scan?.reason];
       }),hosts.length);
     table('Reported findings by severity',[['Severity',57],['Host',78],['Advisory / package',162],['Installed',104],['Fixed in',106]],
       findings.map(row=>{
         const item=JSON.parse(row.value);
         return [item.severity,names.get(row.host),item.id+' / '+item.package+({running:' (running kernel)','other-kernel':' (other installed kernel)',build:' (kernel build package)',other:'',unknown:' (kernel status unknown)'}[item.scope] ?? ''),item.installed,item.fixed || 'Unreported'];
       }),findings[0]?.count ?? 0);
-    line('Partial scans can omit findings. Failed, unsupported and missing scans have no verified finding count.',{color:slate});
+    line('Partial scans can omit findings. The findings table uses the saved excerpt. CVEs are counted once per host.',{color:slate});
   } else {
     const hosts=inventory.details;
     const stats={pending:0,clear:0,unknown:0,offers:0,incomplete:0};

@@ -71,10 +71,13 @@ export function vulnerabilities(db, central) {
         vendorSeverity:Number.isInteger(item.vendorSeverity)&&item.vendorSeverity>=0&&item.vendorSeverity<=4?item.vendorSeverity:null,
         title:safe(item.title,240),
       })).filter(item=>item.id && item.package && item.installed);
-      const status = report.status==='completed' && report.total>findings.length ? 'partial' : report.status;
+      const uniqueCves=report.source==='central' && Number.isSafeInteger(report.uniqueCves) &&
+        report.uniqueCves>=0 && report.uniqueCves<=report.total ? report.uniqueCves : undefined;
+      const status = report.status==='completed' && (findings.length!==report.findings.length ||
+        uniqueCves===undefined && report.total>findings.length) ? 'partial' : report.status;
       query('DELETE FROM trivy_input WHERE host=?').run(host);
       query(`UPDATE trivy_scan SET lease=NULL,expires=NULL,queued=NULL,received=?,result=?,next_due=? WHERE host=?`).run(
-        now,JSON.stringify({status,findings,scopeCounts,runningKernel:safe(report.runningKernel,160),container:['lxc','docker','podman','container'].includes(report.container)?report.container:'',runningKernelMatched:report.runningKernelMatched===true,total:report.total,os:safe(report.os,100),reason:safe(report.reason,200),source:report.source==='central'?'central':'host',
+        now,JSON.stringify({status,findings,scopeCounts,uniqueCves,runningKernel:safe(report.runningKernel,160),container:['lxc','docker','podman','container'].includes(report.container)?report.container:'',runningKernelMatched:report.runningKernelMatched===true,total:report.total,os:safe(report.os,100),reason:safe(report.reason,200),source:report.source==='central'?'central':'host',
           packages:Number.isSafeInteger(report.packages)?report.packages:undefined}),
         row.interval ? now+row.interval*hour : null,host);
       return {accepted:true};
@@ -82,18 +85,31 @@ export function vulnerabilities(db, central) {
     configure(host, body, now) {
       if (body.action==='scan') {
         query('UPDATE trivy_scan SET queued=COALESCE(queued,?) WHERE host=?').run(now,host);
+      } else if (body.action==='retry') {
+        const row=get.get(host);
+        if (row?.lease && row.expires>now) throw new InputError('This scan is still active. Cancel it before retrying.',409);
+        query('DELETE FROM trivy_input WHERE host=?').run(host);
+        query('UPDATE trivy_scan SET lease=NULL,expires=NULL,queued=? WHERE host=?').run(now,host);
+      } else if (body.action==='cancel') {
+        query('DELETE FROM trivy_input WHERE host=?').run(host);
+        query('UPDATE trivy_scan SET lease=NULL,expires=NULL,queued=NULL WHERE host=?').run(host);
+        query(`UPDATE schedule_result SET state='cancelled',finished=?,reservation=NULL,report=?
+          WHERE host=? AND channel='trivy' AND state IN ('waiting','running')`)
+          .run(now,JSON.stringify({message:'Trivy scan cancelled by an operator.'}),host);
       } else throw new InputError('Select a supported scan action.');
       return {ok:true};
     },
     list(hosts, registered, removingHosts, now) {
-      const rows = new Map(query(`SELECT host,available,last_seen,interval,queued,next_due,expires,received,
-        json_extract(result,'$.status') AS status,json_extract(result,'$.total') AS total, json_extract(result,'$.scopeCounts.running') AS runningCVEs FROM trivy_scan`).all().map(row=>[row.host,row]));
+      const rows = new Map(query(`SELECT host,available,last_seen,interval,queued,next_due,lease,expires,received,
+        json_extract(result,'$.status') AS status,json_extract(result,'$.total') AS total,json_extract(result,'$.uniqueCves') AS uniqueCves, json_extract(result,'$.scopeCounts.running') AS runningCVEs FROM trivy_scan`).all().map(row=>[row.host,row]));
       return hosts.filter(host=>host.os==='Linux' && !removingHosts.has(host.id)).map(({id,name,site,env,group})=>{
         const row=rows.get(id);
-        const active=row?.available===(central?2:1) && registered.get(id)>=row.last_seen;
-        return {id,name,site,env,group,available:active,lastSeen:active?row.last_seen:null,
-          status:row?.status, received:row?.received, total:row?.total, runningCVEs:row?.runningCVEs,
-          running:active && row.expires>now, queued:active && row.queued!=null, hours:row?.interval ?? 0, next:row?.next_due};
+        const lastContact=registered.get(id);
+        const capabilityKnown=Boolean(row && lastContact!=null && lastContact>=row.last_seen);
+        const active=capabilityKnown && row.available===(central?2:1);
+        return {id,name,site,env,group,available:active, capabilityStatus:active?'ready':capabilityKnown?'unavailable':registered.has(id)?'awaiting':'unregistered',lastSeen:active?row.last_seen:null,
+          status:row?.status, received:row?.received, total:row?.total, uniqueCves:row?.uniqueCves, runningCVEs:row?.runningCVEs,
+          running:Boolean(row?.lease && row.expires>now), queued:row?.queued!=null, hours:row?.interval ?? 0, next:row?.next_due};
       });
     },
     detail(host) {

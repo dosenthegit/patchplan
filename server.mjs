@@ -8,7 +8,7 @@ import worker from './dist/server/index.js';
 import { scheduler, InputError } from './schedule.mjs';
 import { reports } from './reports.mjs';
 import { demoApi } from './demo.mjs';
-import { agentBootstrap, agentBundle, agentRuntime, downloadProxyContext, matchesHostAddress } from './agent-download.mjs';
+import { agentBootstrap, agentBundle, agentRuntime, goAgentBinary, goAgentManifest, downloadProxyContext, matchesHostAddress } from './agent-download.mjs';
 import { security, securityMode } from './security.mjs';
 import { homeLogin } from './home-login.mjs';
 
@@ -54,7 +54,7 @@ if (agentOrigin && (!/^https?:\/\/(?:[a-z0-9.-]+|\[[a-f0-9:]+\])(?::\d+)?$/i.tes
 
 const downloadProxy = downloadProxyContext(process.env.PATCHPLAN_AGENT_TRUSTED_PROXIES);
 const schedule = scheduler(db,Date.now,{enterprise:access.enterprise,agentRelease:version,
-  autoUpdate:process.env.PATCHPLAN_AGENT_AUTO_UPDATE==='true',runtimeBundle:agentRuntime,centralTrivy:true});
+  autoUpdate:process.env.PATCHPLAN_AGENT_AUTO_UPDATE==='true',runtimeBundle:agentRuntime,goRuntimeBundle:goAgentManifest,centralTrivy:true});
 let trivyPending = false;
 async function scanNextTrivy() {
   if (trivyPending) return;
@@ -62,9 +62,20 @@ async function scanNextTrivy() {
   if (!job) return;
   trivyPending = true;
   try {
-    const report = await scanPackageEvidence(JSON.parse(job.payload),
-      process.env.PATCHPLAN_TRIVY_BINARY || '/usr/local/bin/trivy',join(dataDirectory,'trivy'));
-    schedule.saveTrivy(job.host,job.id,report);
+    let report;
+    try {
+      report = await scanPackageEvidence(JSON.parse(job.payload),
+        process.env.PATCHPLAN_TRIVY_BINARY || '/usr/local/bin/trivy',join(dataDirectory,'trivy'));
+    } catch (error) {
+      console.error('Trivy evidence processing failed:',error.message);
+      report={status:'failed',total:0,findings:[],source:'central',packages:0,
+        reason:'Central Trivy could not process the collected package inventory.'};
+    }
+    try { schedule.saveTrivy(job.host,job.id,report); }
+    catch (error) {
+      if (error.status===409) console.info('Trivy result discarded because its scan was cancelled or replaced.');
+      else throw error;
+    }
   } finally { trivyPending = false; }
 }
 
@@ -147,7 +158,9 @@ const server = createServer({ headersTimeout:15_000, requestTimeout:45_000, maxH
     const bootstrapLink = home && linuxBootstrap && req.method==='GET' && home.acceptsBootstrap(url.searchParams.get('ticket'),origin);
     const isSchedule = /^\/api\/(schedule|runner)(\/|$)/.test(url.pathname);
     const isDownload = url.pathname==='/api/runner/download';
-    const isRunner = isDownload || ['/api/runner/poll','/api/runner/report','/api/runner/enroll'].includes(url.pathname);
+    const isGoBinaryDownload = url.pathname==='/api/runner/go-binary';
+    const isGoStage = url.pathname==='/api/runner/go-stage';
+    const isRunner = isDownload || isGoBinaryDownload || isGoStage || ['/api/runner/poll','/api/runner/report','/api/runner/enroll'].includes(url.pathname);
     if (home && !isRunner) {
       if (!home.allowsOrigin(origin)) return fail(res,403,'Home console access requires HTTPS outside loopback.');
       if (['/login','/logout'].includes(url.pathname)) return await home.handle(req,res,url,origin);
@@ -157,7 +170,7 @@ const server = createServer({ headersTimeout:15_000, requestTimeout:45_000, maxH
     if (isRunner) {
       if (req.method!=='POST') return fail(res,405,'Method not allowed.');
       fingerprint=access.agent(req.headers,origin);
-      if (isDownload && !origin.startsWith('https://')) return fail(res,403,'Agent downloads require HTTPS.','agent_https_required');
+      if ((isDownload || isGoBinaryDownload || isGoStage) && !origin.startsWith('https://')) return fail(res,403,'Agent runtime operations require HTTPS.','agent_https_required');
       const needsEnrollment = url.pathname.endsWith('/enroll') || (isDownload && access.enterprise);
       const pattern=needsEnrollment ? /^Bearer enroll-[a-f0-9]{64}$/ : /^Bearer [a-f0-9]{64}$/;
       if (!pattern.test(req.headers.authorization ?? '')) return fail(res,401,'Invalid agent credentials.');
@@ -210,7 +223,7 @@ const server = createServer({ headersTimeout:15_000, requestTimeout:45_000, maxH
     if (url.pathname.startsWith('/api/demo/')) {
       return respond(res,await demoApi(url.pathname,req.method,url.searchParams),{demo:true});
     }
-    const bodyLimit = url.pathname === '/api/runner/poll' ? 1024 * 1024 : isDownload ? 1024 : isRunner ? 64 * 1024 : maxBodyBytes;
+    const bodyLimit = url.pathname === '/api/runner/poll' ? 1024 * 1024 : isDownload || isGoBinaryDownload ? 1024 : isRunner ? 64 * 1024 : maxBodyBytes;
     let body;
     if ((req.method === 'POST' && (isSchedule || isReport)) || (req.method === 'PUT' && url.pathname === '/api/workspace')) {
       if ((!isRunner && req.headers.origin !== origin) || (isRunner && req.headers.origin) || !req.headers['content-type']?.startsWith('application/json')) {
@@ -252,6 +265,27 @@ const server = createServer({ headersTimeout:15_000, requestTimeout:45_000, maxH
         const bundle = agentBundle(payload.channel,version);
         access.record({id:'agent:'+host.id,role:'agent'},req.method,url.pathname,200,payload.channel);
         return respond(res,bundle);
+      }
+      if (isGoBinaryDownload) {
+        const credentials=req.headers.authorization;
+        const host=schedule.runtimeHost(credentials,fingerprint,'linux');
+        if (!access.enterprise) {
+          const {peer,source,error}=downloadProxy(req.socket.remoteAddress,req.headers['x-forwarded-for'],req.headers['x-forwarded-proto']);
+          if (error) return denyHomeDownload(res,error,peer);
+          if (!await matchesHostAddress(host.name,source)) return denyHomeDownload(res,'host_source_mismatch',peer,source);
+          if (schedule.runtimeHost(credentials,fingerprint,'linux').name!==host.name) return denyHomeDownload(res,'host_address_changed',peer,source);
+        }
+        const {body:binary,sha256}=goAgentBinary(payload.architecture);
+        access.record({id:'agent:'+host.id,role:'agent'},req.method,url.pathname,200,payload.architecture);
+        return res.writeHead(200,{'Cache-Control':'no-store','Content-Type':'application/octet-stream',
+          'Content-Disposition':'attachment; filename="patchplan-agent-linux-'+payload.architecture+'"',
+          'Content-Length':binary.length,'X-Content-Type-Options':'nosniff','X-Patchplan-SHA256':sha256,
+          'X-Patchplan-Version':version}).end(binary);
+      }
+      if (isGoStage) {
+        const result=schedule.api(url.pathname,req.method,payload,req.headers.authorization,url.searchParams,fingerprint,origin.startsWith('https://'));
+        access.record({id:'agent:go-stage',role:'agent'},req.method,url.pathname,200,payload.architecture);
+        return respond(res,result);
       }
       auditSubject=[payload.host,payload.channel,payload.id ?? payload.name,
         url.pathname==='/api/schedule/host-removal' && ['confirm-local-removal','force-removal'].includes(payload.action)?payload.action:null].filter(value=>typeof value==='string')

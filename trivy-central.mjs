@@ -180,12 +180,14 @@ function kernelPackage(distro, [name,version,arch,source]) {
   return {scope:'other'};
 }
 
+const scopeKey = (name,version) => JSON.stringify([name,version.replace(/^0:/,'')]);
+
 function kernelScopes(evidence) {
   const classified = evidence.packages.map(row=>({name:row[0],version:row[1],
     ...kernelPackage(evidence.distro,row)}));
   const runningKernelMatched = classified.some(item=>item.release && item.release===evidence.runningKernel);
   const scopes = new Map(classified.map(item=>[
-    JSON.stringify([item.name,item.version]),
+    scopeKey(item.name,item.version),
     item.scope ?? (item.release && runningKernelMatched
       ? item.release===evidence.runningKernel?'running':'other-kernel'
       : 'unknown')
@@ -221,14 +223,28 @@ export async function scanPackageEvidence(evidence,binary,cacheDir,{
     const targets = (scan.Results ?? []).filter(row=>row.Class==='os-pkgs');
     const {scopes,runningKernelMatched} = kernelScopes(evidence);
     const vendorName=packageTypes[evidence.distro][0];
-    const findings = targets.flatMap(row=>row.Vulnerabilities ?? []).filter(row=>row.VulnerabilityID && row.PkgName && row.InstalledVersion)
-      .map(row=>({id:row.VulnerabilityID,package:row.PkgName,installed:row.InstalledVersion,
-        scope:scopes.get(JSON.stringify([row.PkgName,row.InstalledVersion])) ?? 'other',fixed:row.FixedVersion,severity:row.Severity,
-        severitySource:row.SeveritySource,status:row.Status,dataSource:row.DataSource,
-        vendorSeverity:row.VendorSeverity?.[vendorName],vendorName,title:row.Title}));
     const weights = ['CRITICAL','HIGH','MEDIUM','LOW','UNKNOWN'];
     const rank = severity=>weights.includes(severity)?weights.indexOf(severity):weights.length;
-    findings.sort((a,b)=>rank(a.severity)-rank(b.severity));
+    const unique = new Map();
+    for (const target of targets) {
+      for (const row of target.Vulnerabilities ?? []) {
+        if (!row.VulnerabilityID || !row.PkgName || !row.InstalledVersion) continue;
+        const id=/^CVE-/i.test(row.VulnerabilityID)?row.VulnerabilityID.toUpperCase():row.VulnerabilityID;
+        const key=JSON.stringify([id,scopeKey(row.PkgName,row.InstalledVersion)]);
+        const existing=unique.get(key);
+        const fixes=existing?.fixes ?? new Set();
+        if (row.FixedVersion) fixes.add(row.FixedVersion);
+        if (existing && rank(existing.finding.severity)<=rank(row.Severity)) continue;
+        unique.set(key,{fixes,finding:{id,package:row.PkgName,installed:row.InstalledVersion,
+          scope:scopes.get(scopeKey(row.PkgName,row.InstalledVersion)) ??
+            (kernelPackage(evidence.distro,[row.PkgName,row.InstalledVersion,'','']).scope==='other'?'other':'unknown'),
+          severity:row.Severity,severitySource:row.SeveritySource,status:row.Status,dataSource:row.DataSource,
+          vendorSeverity:row.VendorSeverity?.[vendorName],vendorName,title:row.Title}});
+      }
+    }
+    const findings=[...unique.values()].map(({finding,fixes})=>({...finding,fixed:[...fixes].sort().join(', ')}))
+      .sort((a,b)=>rank(a.severity)-rank(b.severity));
+    const uniqueCves=new Set(findings.filter(row=>/^CVE-/i.test(row.id)).map(row=>row.id)).size;
     const counts = {};
     const visible = [];
     for (const finding of findings) {
@@ -237,14 +253,14 @@ export async function scanPackageEvidence(evidence,binary,cacheDir,{
       if (/^CVE-/i.test(finding.id)) bucket.cves.add(finding.id);
     }
     const scopeCounts = Object.fromEntries(Object.entries(counts).map(([scope,bucket])=>[scope,bucket.cves.size]));
-    const detail = {runningKernel:evidence.runningKernel,container:evidence.container,runningKernelMatched,scopeCounts,findings:visible,total:findings.length};
+    const detail = {runningKernel:evidence.runningKernel,container:evidence.container,runningKernelMatched,scopeCounts,findings:visible,total:findings.length,uniqueCves};
     const scanned = targets.reduce((sum,target)=>sum+(target.PackageCount ?? target.Packages?.length ?? 0),0);
     if (scan.Metadata?.OS?.EOSL || /unsupported (?:os|operating system)|(?:os|operating system).{0,80}(?:not supported|end.of.life)/i.test(stderr) ||
         !scanned) {
       return {...base,status:'unsupported',...detail,reason:'Trivy could not verify coverage for this OS release.'};
     }
     const incomplete = evidence.state==='partial' || scanned<evidence.packages.length;
-    return {...base,status:incomplete || findings.length>visible.length?'partial':'completed',
+    return {...base,status:incomplete?'partial':'completed',
       reason:incomplete?'Some installed packages could not be verified.':'',
       ...detail};
   } catch (error) {

@@ -48,3 +48,7 @@ __pycache__/
 coverage/
 .DS_Store
 Thumbs.db
+
+# Local Go agent build output
+agents/go/build/
+agents/go/patchplan-agent

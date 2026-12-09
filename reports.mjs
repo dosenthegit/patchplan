@@ -128,7 +128,7 @@ export function reports(db, readInventory, env = process.env, clock = Date.now, 
       const hosts=inventory.details.filter(host=>host.os==='Linux');
       const ids=JSON.stringify(hosts.map(host=>host.id));
       const scans=query(`SELECT host,received,json_extract(result,'$.status') status,
-        json_extract(result,'$.total') total,json_extract(result,'$.reason') reason FROM trivy_scan
+        json_extract(result,'$.total') total,json_extract(result,'$.uniqueCves') uniqueCves,json_extract(result,'$.reason') reason FROM trivy_scan
         WHERE host IN (SELECT value FROM json_each(?))`).all(ids);
       const findings=query(`SELECT s.host,j.value,count(*) OVER () AS count FROM trivy_scan s,
         json_each(s.result,'$.findings') j WHERE s.host IN (SELECT value FROM json_each(?))

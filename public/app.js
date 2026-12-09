@@ -24,7 +24,8 @@ const paths = {
 const icon = (name, size = 20) => '<svg aria-hidden="true" width="'+size+'" height="'+size+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="'+paths[name]+'"/></svg>';
 const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 const $ = selector => document.querySelector(selector);
-const fmt = value => value ? new Intl.DateTimeFormat('en-GB', { dateStyle:'short', timeStyle:'short', timeZone }).format(new Date(value)) : '—';
+const dateFormat = new Intl.DateTimeFormat('en-GB', { dateStyle:'short', timeStyle:'short', timeZone });
+const fmt = value => value ? dateFormat.format(new Date(value)) : '—';
 function localTime(value) {
   if (!value) return '';
   const date = new Date(value);
@@ -33,8 +34,9 @@ function localTime(value) {
 }
 const readTime = value => value ? new Date(value).toISOString() : '';
 const tones = {
-  Planned:'neutral', Started:'blue', Installed:'blue', Verified:'green', Failed:'red', 'Action required':'amber',
-  Reporting:'green', 'Missing agent':'amber', 'Not reporting':'red', Unknown:'neutral'
+  Planned:'neutral', Started:'blue', Installed:'blue', Verified:'green', Failed:'red', 'Action required':'amber', 'Verification pending':'amber',
+  'Awaiting first contact':'blue', 'Awaiting inventory':'amber', 'Maintenance in progress':'blue',
+  'Restart required':'amber', 'Channel needs attention':'amber', Reporting:'green', 'Missing agent':'amber', 'Not reporting':'red', Unknown:'neutral'
 };
 const tag = (label, tone = tones[label] ?? 'neutral') => '<span class="tag '+tone+'"><i></i>'+esc(label)+'</span>';
 const btn = (label, action, glyph, kind = '') => '<button type="button" class="button '+kind+'" data-action="'+action+'">'+(glyph ? icon(glyph,17) : '')+esc(label)+'</button>';
@@ -63,9 +65,22 @@ let agentAutoUpdate = false;
 let contactCheckedAt = 0, rolloutFilter = '';
 let agentContacts = null, contactLoad = null, contactError = '';
 const channelName = { linux:'Linux', 'windows-update':'Windows Update', winget:'WinGet', trivy:'Trivy' };
+const agentViewStates = [...agents.slice(0,3), 'Awaiting first contact', 'Channel needs attention', 'Unknown'];
 function contact(h) {
   if (demo) return { status:agentStatus(h, data().threshold), lastSeen:Date.parse(h.report) || 0 };
-  return runnerContact(agentContacts && (agentContacts.get(h.id) ?? []), data().threshold);
+  const runners=agentContacts?.get(h.id);
+  if (!runners?.length) return runnerContact(agentContacts ? [] : null,data().threshold);
+  const required=h.os==='Windows'?'windows-update':'linux';
+  const expected=[...new Set([required,...runners.map(row=>row.channel)])];
+  const states=expected.map(channel=>channelContact(runners.find(row=>row.channel===channel)));
+  const lastSeen=Math.max(...states.map(state=>state.lastSeen));
+  if (states.every(state=>state.status==='Reporting')) return {status:'Reporting',lastSeen};
+  if (states.every(state=>state.status===states[0].status)) return {status:states[0].status,lastSeen};
+  return {status:'Channel needs attention',lastSeen};
+}
+function channelContact(runner) {
+  if (runner && !runner.last_seen) return {status:'Awaiting first contact',lastSeen:0};
+  return runnerContact(agentContacts ? (runner ? [runner] : []) : null,data().threshold);
 }
 function refreshContacts(background = false) {
   if (contactLoad) return contactLoad;
@@ -261,7 +276,7 @@ function overview() {
   const patchLevels = [
     ['Updates reported',stats.pending,'amber'],
     ['No updates reported',stats.clear,'green'],
-    ['Incomplete inventory',stats.incomplete,'neutral']
+    ['Inventory needs attention',stats.incomplete,'amber']
   ];
   const distribution = systems.map(system=>'<tr class="os-family"><th scope="row">'+esc(system.os)+'</th><td>'+number.format(system.total)+'</td><td>'+
     '<div class="os-share"><span>'+percent.format(portion(system.total))+'</span><div class="os-track" aria-hidden="true"><div style="width:'+100*portion(system.total)+'%"></div></div></div></td></tr>'+
@@ -271,7 +286,7 @@ function overview() {
   return title+message+metrics([
     ['Total hosts',number.format(stats.total),'Registered in host inventory','server','blue','all-hosts'],
     ...patchLevels.map(([label,count,tone],i)=>[label,number.format(count),
-      [number.format(stats.offers)+' update offers across hosts'+(stats.awaitingScan?' · '+number.format(stats.awaitingScan)+' awaiting a new scan':''),'Current scans show no updates','Missing, stale or incomplete scans'][i],
+      [number.format(stats.offers)+' update offers across hosts'+(stats.awaitingScan?' · '+number.format(stats.awaitingScan)+' awaiting a new scan':''),'Current scans show no updates','Missing, failed, stale or incomplete scans'][i],
       ['box','shield','info'][i],tone,['open-patches','','hosts-with-incomplete-inventory'][i]])
   ])+'<p class="muted">Scans are current for 12 hours. All registered update channels must report before a host can be marked clear.'+
     (serverTime?' Last refreshed '+fmt(serverTime)+'.':'')+'</p><section class="panel space-top">'+panelTitle('Operating systems and versions','Shows the reported OS when available and the recorded OS otherwise.')+
@@ -308,7 +323,7 @@ function getHosts() {
 }
 function filterBar(items) {
   const fields = [['Operating system','os',oses],['Site','site',values(items,'site')],['Environment','env',values(items,'env')],['Host group','group',values(items,'group')],
-    ...(view === 'agents' ? [['Agent status','agent',agents],['Channel','channel',Object.entries(channelName).map(([id,label])=>[label,id])]] : [['Error type','errorType',errors],['Rollout status','state',demo?states:[...states,'Removal pending','Unknown']]])];
+    ...(view === 'agents' ? [['Agent status','agent',agentViewStates],['Channel','channel',Object.entries(channelName).map(([id,label])=>[label,id])]] : [['Error type','errorType',errors],['Rollout status','state',demo?states:[...states,'Awaiting first contact','Awaiting inventory','Maintenance in progress','Restart required','Verification pending','Removal pending','Unknown']]])];
   return '<div class="filter-bar"><label class="search">'+icon('search',17)+'<input type="search" id="host-search" placeholder="Search hosts…" aria-label="Search hosts" value="'+esc(searchQuery)+'"></label>'+
     '<div class="filter-controls">'+fields.map(([label,k,options])=>select('filter-'+k,[[label,''],...options],filters[k]??'','data-filter="'+k+'" aria-label="'+label+'"')).join('')+'</div>'+
     '<div class="filter-end">'+(view === 'hosts' ? select('group-by',[['Group by',''],['Operating system','os'],['Environment','env'],['Site','site'],['Host group','group']],groupBy,'id="group-by" aria-label="Group hosts"'):'')+
@@ -329,6 +344,49 @@ function hostDeleteControl(host) {
   return '<span class="host-delete-control"><button type="button" class="button danger" data-action="remove-host:'+esc(host.id)+'"'+
     (reason?' disabled':'')+'>Delete host</button>'+(reason?'<small>'+esc(reason)+'</small>':'')+'</span>';
 }
+async function queueInventoryScanForm(host) {
+  if (!host || demo || !['admin','operator'].includes(securityInfo?.role)) return;
+  try {
+    const response=await fetch('/api/schedule/inventory?host='+encodeURIComponent(host.id));
+    const detail=await response.json();
+    if (!response.ok) throw new Error(detail.message || 'Could not load registered agent channels.');
+    const channels=detail.channels ?? [];
+    if (!channels.length) {
+      showDialog('Queue inventory scan · '+host.name,'A registered agent is required before Patchplan can request a scan.',
+        '<p>No eligible agent channel is registered for this host.</p>','',null);
+      return;
+    }
+    const rows=channels.map(item=>{
+      const label=channelName[item.id] || item.id;
+      const state=[];
+      if (item.scanRequested!=null) state.push('Queued since '+fmt(item.scanRequested));
+      if (item.scanStartedAt!=null) state.push('Scan started · '+fmt(item.scanStartedAt)+' · awaiting report');
+      else if (item.scanOfferedAt!=null) state.push('Offered to agent · '+fmt(item.scanOfferedAt));
+      else if (item.scanRequested!=null && item.lastContact>item.scanRequested) state.push('Agent contacted · waiting for scan start');
+      if (item.scanError) state.push('Last scan failed · '+fmt(item.scanErrorAt)+' · '+item.scanError);
+      else if (item.scanRequested==null) state.push(item.lastScan?'Last inventory · '+fmt(item.lastScan):'First inventory');
+      return '<label class="picker-row"><input type="checkbox" name="channel" value="'+esc(item.id)+'" checked> <b>'+esc(label)+'</b><small>'+esc(state.join(' · '))+'</small></label>';
+    }).join('');
+    showDialog('Queue inventory scan · '+host.name,
+      'Choose the registered package channels to rescan. The request runs when each agent next contacts Patchplan.',
+      rows+'<p class="muted">This refreshes package inventory and update offers. It does not install updates or restart the host.</p>',
+      'Queue scan',async form=>{
+        const selected=form.getAll('channel');
+        if (!selected.length) throw new Error('Select at least one agent channel.');
+        const queued=await fetch('/api/schedule/inventory/rescan',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({host:host.id,channels:selected})});
+        const result=await queued.json();
+        if (!queued.ok) throw new Error(result.message || 'Could not queue inventory scans.');
+        await load();
+        const requeued=new Set(result.requeued ?? []);
+        const refreshed=selected.filter(channel=>requeued.has(channel)).map(channel=>channelName[channel] || channel);
+        const newlyQueued=selected.filter(channel=>!requeued.has(channel)).map(channel=>channelName[channel] || channel);
+        const details=[refreshed.length?'request refreshed for '+refreshed.join(' and '):'',
+          newlyQueued.length?'queued for '+newlyQueued.join(' and '):''].filter(Boolean).join('; ');
+        return 'Inventory scan '+details+'. It will run when the agent next contacts Patchplan.';
+      });
+  } catch(error) { notify(error.message || 'Could not queue an inventory scan.'); }
+}
 function hostTable(items) {
   if (!items.length) return '<div id="host-results">'+emptyState('server','No matching hosts',data().hosts.length?'Adjust the filters to see more hosts.':'Add a host or import your inventory.',data().hosts.length||view!=='hosts'?'':btn('Add host','host-new','plus','primary'))+'</div>';
   const limit = 25;
@@ -343,12 +401,12 @@ function hostTable(items) {
     const removal = removalStatus(h);
     const rollout = rolloutFor(h);
     const restart = !demo && !removal && rebootRequired.has(h.id)
-      ? '<small class="host-reboot-status">Reboot required</small>' : '';
+      ? '<small class="host-reboot-status">Restart required</small>' : '';
     return groupRow + '<tr><td><button class="text-btn host-link" data-action="host:'+esc(h.id)+'"><span class="host-icon '+esc(h.os.toLowerCase())+'">'+icon(h.os==='Windows'?'windows':'linux',16)+'</span><b>'+esc(h.name)+'</b></button>'+restart+'</td>'+
       '<td><b class="cell-major">'+esc(h.os)+'</b><small>'+esc(displayedOsVersion(h))+'</small></td><td><b class="cell-major">'+esc(h.env)+'</b><small>'+esc(h.site)+'</small></td>'+
-      '<td>'+esc(h.group)+'</td><td>'+(removal || '<span title="'+esc(rollout.reason)+'">'+tag(rollout.state)+'</span>')+'</td><td class="next-cell">'+esc(h.next || '—')+'</td><td class="time-cell">'+fmt(rollout.verified)+'</td></tr>';
+      '<td>'+esc(h.group)+'</td><td>'+(removal || '<span title="'+esc(rollout.reason)+'">'+tag(rollout.state)+'</span>')+'</td><td class="next-cell">'+esc(rollout.nextAction || h.next || '—')+'</td><td class="time-cell">'+fmt(rollout.verified)+'</td></tr>';
   }).join('');
-  return '<div id="host-results"><div class="table-wrap"><table><thead><tr><th>Hostname</th>'+(view === 'agents' ? '<th>Agent status</th><th>Channels</th><th>Actions</th>' : '<th>Operating system</th><th>Environment / site</th><th>Host group</th><th>Rollout status</th><th>Next action</th><th>Verified</th>')+'</tr></thead><tbody>'+rows+'</tbody></table></div>'+
+  return '<div id="host-results"><div class="table-wrap"><table><thead><tr><th>Hostname</th>'+(view === 'agents' ? '<th>Agent status</th><th class="agent-channel-column">Channel</th><th class="agent-channel-column">Channel</th><th>Actions</th>' : '<th>Operating system</th><th>Environment / site</th><th>Host group</th><th>Rollout status</th><th>Next action</th><th>Verified</th>')+'</tr></thead><tbody>'+rows+'</tbody></table></div>'+
     pager(currentPage,maxPage,'host-page',(start+1)+'–'+(start+pageItems.length)+' of '+items.length+' hosts')+'</div>';
 }
 const pager = (current,total,action,label) => '<div class="table-foot"><span>'+esc(label)+'</span><div class="actions"><button type="button" class="button" data-action="'+action+':'+(current-1)+'" '+(current<=1?'disabled':'')+'>Previous</button><button type="button" class="button" data-action="'+action+':'+(current+1)+'" '+(current>=total?'disabled':'')+'>Next</button></div></div>';
@@ -359,11 +417,12 @@ function inventory() {
     filterBar(d.hosts)+hostTable(getHosts())+'</section>';
 }
 function agentView() {
-  const d = data(), agentCounts = agents.map(a => d.hosts.filter(h=>contact(h).status===a).length);
+  const d = data(), agentCounts = agentViewStates.map(a => d.hosts.filter(h=>contact(h).status===a).length);
   return header('Agent status','Identify hosts with missing agents, stale contact or unknown status.',btn('Install agent','agent-install','download')+(!demo&&securityInfo?.role==='admin'?btn('Update all agents','agent-update-all','download'):'')+btn('Refresh contact','refresh-contacts','history')+btn('Contact threshold · '+d.threshold+' h','threshold','clock'))+
     (!demo && contactError ? '<p class="scheduler-message" role="status">'+esc(contactError)+'</p>' : '')+
-    metrics(agents.map((a,i)=>[a,agentCounts[i],['Within the contact threshold','No registered agent','Last contact exceeds the threshold','Awaiting contact or unknown'][i],
-      ['activity','server','alert','info'][i],['green','amber','red','blue'][i],'agent-filter:'+i]))+
+    metrics(agentViewStates.map((a,i)=>[a,agentCounts[i],
+      ['All expected channels contacted recently','No registered agent','Last contact exceeds the threshold','Registered agent has yet to connect','Expected channels have different contact states','Contact status unavailable'][i],
+      ['activity','server','alert','clock','alert','info'][i],['green','amber','red','blue','amber','blue'][i],'agent-filter:'+i]))+
     '<section class="panel inventory">'+panelTitle('Agent inventory',demo?'Demo mode displays sample agent reports.':'Versions are reported per agent channel. Automatic updates are '+(agentAutoUpdate?'enabled.':'disabled.'))+filterBar(d.hosts)+hostTable(getHosts())+'</section>';
 }
 function agentRow(host) {
@@ -371,26 +430,25 @@ function agentRow(host) {
   const runners = agentContacts?.get(host.id) ?? [];
   const admin = !demo && securityInfo?.role==='admin';
   const channelIds = host.os==='Windows' ? ['windows-update','winget'] : ['linux'];
-  const channels = channelIds.map(channel=>{
+  const [primaryChannel, secondaryChannel] = channelIds.map(channel=>{
     const runner = runners.find(entry=>entry.channel===channel);
-    const status = runnerContact(
-      agentContacts ? (runner ? [runner] : []) : null,data().threshold);
-    const updateStatus = runner && (runner.update_requested!=null ? 'Update queued' : runner.update_available ? 'Update available' : '');
+    const status = channelContact(runner);
+    const updateStatus = runner && (runner.update_requested!=null ? 'Update queued' : runner.update_available ? 'Update available' : runner.migration_available ? 'Go migration available' : '');
     return '<div class="agent-channel"><b>'+esc(channelName[channel])+'</b>'+
-      tag(status.status)+
+      '<div class="agent-channel-status">'+tag(status.status)+'<div class="agent-channel-details">'+
       (runner ? '<small>'+esc(runner.agent_version || 'Version unreported')+
         (updateStatus?' · '+esc(updateStatus):'')+'</small>' : '')+
-      (status.lastSeen ? '<small>Last contact '+fmt(status.lastSeen)+'</small>' : '')+
-      (admin&&runner?.update_available&&runner.update_requested==null?'<button type="button" class="button" data-action="agent-update:'+esc(host.id)+
-        '" data-channel="'+esc(channel)+'" aria-label="Update '+esc(channelName[channel])+' agent">Update agent</button>':'')+'</div>';
-  }).join('');
+      (status.lastSeen ? '<small>Last contact '+fmt(status.lastSeen)+'</small>' : '')+'</div></div>'+
+      (admin&&(runner?.update_available || runner?.migration_available)&&runner.update_requested==null?'<button type="button" class="button" data-action="agent-update:'+esc(host.id)+
+        '" data-channel="'+esc(channel)+'" aria-label="Update '+esc(channelName[channel])+' agent">'+(runner.update_available?'Update agent':'Migrate to Go')+'</button>':'')+'</div>';
+  });
   const trivy = !demo && host.os==='Linux' ? runners.find(runner=>runner.channel==='linux') : null;
-  const scanner = trivy ? '<div class="agent-channel"><b>Trivy</b>'+
-    (trivy.trivyAvailable ? tag(runnerContact([{last_seen:trivy.trivySeen}],data().threshold).status) : '<small>Agent update required</small>')+
-    '<a class="text-btn" href="/vulnerabilities?host='+encodeURIComponent(host.id)+'">Scan results</a></div>' : '';
+  const scanner = trivy ? '<div class="agent-channel"><b>Trivy</b><div class="agent-channel-status">'+
+    (trivy.trivyAvailable ? tag(trivy.trivyStatus || 'Not scanned',({Completed:'green',Scanning:'blue',Queued:'amber',Failed:'red','Partial results':'amber','Coverage unverified':'amber'})[trivy.trivyStatus]) : '<small>'+esc(trivy.trivyCapabilityStatus==='awaiting'?'Awaiting agent capability report':'Scan capability unavailable')+'</small>')+
+    '<a class="text-btn" href="/vulnerabilities?host='+encodeURIComponent(host.id)+'">Scan results</a></div></div>' : '';
   return '<tr><td><button type="button" class="text-btn" data-action="agent-host:'+esc(host.id)+'"><b>'+
     esc(host.name)+'</b></button><small>'+esc(host.os+' · '+host.site)+'</small></td><td>'+
-    tag(summary.status)+'</td><td><div class="agent-channels">'+channels+scanner+'</div></td><td>'+
+    tag(summary.status)+'</td><td>'+primaryChannel+'</td><td>'+(secondaryChannel || scanner || '—')+'</td><td>'+
     (admin?'<button type="button" class="button" data-action="agent-token:'+esc(host.id)+'">Manage token</button>':'')+'</td></tr>';
 }
 
@@ -462,7 +520,7 @@ async function refreshRolloutView(background = false) {
 }
 
 function guideView() {
-  const title = header('Rollout Status','Review agent contact, patch inventory and maintenance evidence.',
+  const title = header('Rollout Status','Review agent contact, patch inventory and maintenance evidence. An interrupted job triggers a fresh scan. Review its complete results and release the host only after confirming it is idle and has no pending restart.',
     demo ? '' : btn('Refresh','refresh-rollout','history'));
   const hosts = data().hosts;
   const notice = demo ? 'Demo mode · Sample host records.' :
@@ -474,7 +532,7 @@ function guideView() {
     const contactEvidence = demo || !agentContacts || !channels.length
       ? contact(host).status+(contact(host).lastSeen?' · '+fmt(contact(host).lastSeen):'')
       : channels.map(runner=>{
-        const state = runnerContact([runner],data().threshold);
+        const state = channelContact(runner);
         return (channelName[runner.channel] ?? runner.channel)+' · '+state.status+
           (state.lastSeen?' · '+fmt(state.lastSeen):'');
       }).join(' / ');
@@ -484,14 +542,15 @@ function guideView() {
     return {host,report,contactEvidence,issues};
   });
   const verified = checks.filter(row=>row.report.state==='Verified').length;
-  const attention = checks.filter(row=>['Failed','Action required'].includes(row.report.state)).length;
-  const visible = checks.filter(({report})=>!rolloutFilter || (rolloutFilter==='attention' ? ['Failed','Action required'].includes(report.state) : !['Verified','Failed','Action required'].includes(report.state)));
+  const attention = checks.filter(row=>['Failed','Action required','Restart required'].includes(row.report.state)).length;
+  const visible = checks.filter(({report})=>!rolloutFilter || (rolloutFilter==='attention' ? ['Failed','Action required','Restart required'].includes(report.state) : !['Verified','Failed','Action required','Restart required'].includes(report.state)));
   const rows = visible.map(({host,report,contactEvidence,issues})=>'<tr><td><button type="button" class="text-btn" data-action="agent-host:'+esc(host.id)+'">'+esc(host.name)+'</button></td>'+
-    '<td>'+tag(report.state)+'</td><td>'+esc(contactEvidence)+'</td><td>'+esc(issues.join(' / ') || (report.verified?'Current inventory verified':'—'))+'</td>'+
-    '<td>'+esc(report.error || report.reason || host.evidence || '—')+'</td><td>'+fmt(report.verified)+'</td></tr>').join('');
+    '<td>'+tag(report.state)+'</td><td>'+esc(contactEvidence)+'</td><td>'+esc([...issues,...(report.inventoryEvidence ?? []).filter(item=>item.received).map(item=>
+      (channelName[item.channel] ?? item.channel)+' · '+(item.current?'Current inventory':'Previous inventory')+' · '+fmt(item.received))].join(' / ') || '—')+'</td>'+
+    '<td>'+esc(report.error || report.reason || host.evidence || '—')+(report.nextAction?'<small>'+esc(report.nextAction)+'</small>':'')+'</td><td>'+fmt(report.verified)+'</td></tr>').join('');
   return title+'<p class="scheduler-message" role="status">'+esc([notice, !demo && contactError].filter(Boolean).join(' '))+'</p>'+
     metrics([['Verified',verified,'Current agent and patch evidence','shield','green'],
-      ['Needs attention',attention,'Failed or action required','alert','amber'],
+      ['Needs attention',attention,'Failed, action or restart required','alert','amber'],
       ['Awaiting verification',hosts.length-verified-attention,'Planned, in progress or unknown','clock','blue']])+
     '<section class="panel space-top">'+panelTitle('Host checks','Status and evidence are derived from reports received by Patchplan.')+
     '<div class="filter-bar">'+select('rollout-filter',[['All statuses',''],['Needs attention','attention'],['Awaiting verification','awaiting']],rolloutFilter,'id="rollout-filter" aria-label="Rollout status"')+'</div>'+
@@ -618,6 +677,103 @@ function forceRemovalForm(host) {
     });
 }
 
+function mountHostActivityTabs(form, host) {
+  const body=form.querySelector('.dialog-body');
+  const inventory=document.createElement('section');
+  inventory.id='host-panel-inventory';
+  const formError=body.querySelector('#form-error');
+  while (body.firstChild!==formError) inventory.append(body.firstChild);
+  body.prepend(inventory);
+
+  const tabs=document.createElement('nav');
+  tabs.className='host-card-tabs';
+  tabs.setAttribute('aria-label','Host card sections');
+  body.prepend(tabs);
+  const views=[['inventory','Host details'],['installation','Latest installation'],
+    ['reboot','Latest reboot'],['events','Agent logs']];
+  const panels=new Map([['inventory',inventory]]);
+  for (const [key,label] of views) {
+    if (key!=='inventory') {
+      const panel=document.createElement('section');
+      panel.id='host-panel-'+key;
+      panel.hidden=true;
+      body.insertBefore(panel,formError);
+      panels.set(key,panel);
+    }
+    const button=document.createElement('button');
+    button.type='button';
+    button.className='button';
+    button.dataset.hostActivityTab=key;
+    button.setAttribute('aria-controls',panels.get(key).id);
+    button.setAttribute('aria-pressed',String(key==='inventory'));
+    button.textContent=label;
+    tabs.append(button);
+  }
+
+  function renderActivity(key, data) {
+    if (key==='events') {
+      const events=[...data.events];
+      for (const scan of data.scans) {
+        if (scan.scanError && !events.some(event=>event.recorded===scan.scanErrorAt && event.channel===scan.channel && event.kind==='inventory failure')) {
+          events.push({channel:scan.channel,recorded:scan.scanErrorAt,kind:'inventory failure',message:scan.scanError});
+        }
+      }
+      events.sort((a,b)=>b.recorded-a.recorded);
+      return '<p class="muted">Recent inventory and maintenance events received by Patchplan.</p>'+
+        (events.length ? '<ul class="host-agent-events">'+events.map(event=>
+          '<li><b>'+esc(fmt(event.recorded)+' · '+(channelName[event.channel] || event.channel)+' · '+event.kind)+
+          '</b><pre class="host-activity-output">'+esc(event.message)+'</pre></li>').join('')+'</ul>' :
+          '<p>No agent events recorded yet.</p>');
+    }
+    const job=data[key];
+    if (!job) return '<p>No '+(key==='reboot'?'restart':'installation')+' result has been reported for this host.</p>';
+    const report=job.report;
+    const outcomeLabel={installed:'Installed',verified:'Restart verified',noop:'No changes',failed:'Failed',
+      action:'Action required',unknown:'Verification pending',running:'Maintenance in progress'}[job.state] ?? job.state;
+    return '<h3>'+esc(job.name)+'</h3><p>'+esc((channelName[job.channel] || job.channel)+' · '+outcomeLabel)+
+      '</p><p class="muted">'+esc('Started '+fmt(job.started)+' · Result recorded '+fmt(job.finished))+
+      '</p><pre class="host-activity-output">'+esc(report.message || 'No result details reported.')+'</pre>'+
+      (report.installed ? '<h4>Reported package changes</h4><pre class="host-activity-output">'+esc(report.installed)+'</pre>' : '')+
+      (key==='installation' ? '<h4>Package manager output</h4>'+
+        (report.packageOutput ? '<pre class="host-activity-output" tabindex="0">'+esc(report.packageOutput)+'</pre>' :
+          '<p class="muted">No package manager output was reported for this run.</p>') : '')+
+      (report.reboot ? '<p>Agent reported that a restart is required.</p>' : '');
+  }
+
+  let selected='inventory';
+  let request=0;
+  tabs.addEventListener('click',async event=>{
+    const button=event.target.closest('[data-host-activity-tab]');
+    if (!button) return;
+    selected=button.dataset.hostActivityTab;
+    const generation=++request;
+    for (const control of tabs.children) {
+      control.setAttribute('aria-pressed',String(control===button));
+    }
+    for (const [key,panel] of panels) panel.hidden=key!==selected;
+    for (const control of form.querySelectorAll('footer .host-footer-actions, footer button[type="submit"]')) {
+      control.hidden=selected!=='inventory';
+    }
+    if (selected==='inventory') return;
+    const panel=panels.get(selected);
+    panel.textContent='Loading…';
+    try {
+      const response=await fetch('/api/schedule/host-activity?host='+encodeURIComponent(host.id));
+      const data=await response.json();
+      if (!response.ok) throw new Error(data.message || 'Could not load host activity.');
+      if (generation===request && panel.isConnected) panel.innerHTML=renderActivity(selected,data);
+    } catch (error) {
+      if (generation===request && panel.isConnected) panel.textContent=error.message;
+    }
+  });
+  form.addEventListener('submit',event=>{
+    if (selected!=='inventory') {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  },true);
+}
+
 function hostForm(h) {
   if (h && removalStatus(h)) return hostRemovalForm(h);
   const item = h ?? {os:'Linux',state:'Planned',agent:'Unknown'};
@@ -639,10 +795,11 @@ function hostForm(h) {
     (demo ? field('Agent status',select('agent',agents,item.agent))+
       field('Last observed agent report',input('report',localTime(item.report),'type="datetime-local"')) : '')+
     field(demo?'Verified at':'Verification time',input('verified',localTime(automatic ? automatic.verified : item.verified),'type="datetime-local"'+(automatic?' readonly':'')))+
-    field('Verification evidence',area('evidence',automatic ? (automatic.verified ? 'Agent report · '+automatic.reason : '') : item.evidence,(automatic?'readonly ':'')+'maxlength="2000" placeholder="For example, a log, agent report or completed check"'),true)+
+    field('Verification evidence',area('evidence',automatic ? (automatic.inventoryEvidence ?? []).map(item=>(channelName[item.channel] ?? item.channel)+' · '+
+      (item.received?(item.current?'Current inventory':'Previous inventory')+' · '+fmt(item.received):'No inventory received')).join('\n') : item.evidence,(automatic?'readonly ':'')+'maxlength="2000" placeholder="For example, a log, agent report or completed check"'),true)+
     field('Error type',select('errorType',[['None recorded',''],...errors],item.errorType))+
-    field('Next action',input('next',item.next,'maxlength="200"'))+
-    field('Error message',area('error',automatic ? (automatic.error || 'No issues reported') : item.error,(automatic?'readonly ':'')+'maxlength="4000"'),true)+
+    field('Next action',input('next',automatic?.nextAction || item.next,'maxlength="200"'+(automatic?' readonly':'')))+
+    field('Error message',area('error',automatic ? (automatic.error || (automatic.state==='Verified'?'No issues reported':'Current evidence is unavailable.')) : item.error,(automatic?'readonly ':'')+'maxlength="4000"'),true)+
     field('Note',area('note',item.note,'maxlength="2000"'),true)+'</div>',
     'Save host', async form=>{
       const record = {id:h?.id??id()};
@@ -653,7 +810,7 @@ function hostForm(h) {
       record.report = demo && get(form,'report')!==localTime(item.report) ? readTime(get(form,'report')) : item.report ?? '';
       record.verified = get(form,'verified')===localTime(item.verified) ? item.verified ?? '' : readTime(get(form,'verified'));
       if (demo && (record.agent==='Reporting' || record.report)) validateTime(record.report,'The agent report time');
-      if (automatic) Object.assign(record,{state:item.state, verified:item.verified ?? '', evidence:item.evidence ?? '',error:item.error ?? ''});
+      if (automatic) Object.assign(record,{state:item.state, verified:item.verified ?? '', evidence:item.evidence ?? '',error:item.error ?? '',next:item.next ?? ''});
       if (!automatic && (record.verified || record.state==='Verified')) validateTime(record.verified,'The verification time');
       if (!automatic && record.state==='Verified' && !record.evidence) throw new Error('Enter evidence before marking the host as verified.');
       if (!automatic && record.state==='Failed' && (!record.errorType || !record.error)) throw new Error('Enter an error type and message.');
@@ -664,10 +821,12 @@ function hostForm(h) {
       },{title:h?'Host updated':'Host added',detail:(h&&h.name!==record.name?h.name+' → ':'')+record.name+' · '+record.state+(record.errorType?' · '+record.errorType:'')});
       return !h && !demo && isAlpineHost(record.os,record.osVersion) ? {alpineHost:record.id} : 'Host saved.';
     }, h?'<div class="host-footer-actions">'+hostDeleteControl(h)+
+      (!demo && ['admin','operator'].includes(securityInfo?.role)?btn('Queue inventory scan','inventory-scan:'+h.id,'history'):'')+
       ((!demo || sampleHostIds.has(h.id))?'<a class="button" href="/patches?host='+encodeURIComponent(h.id)+'">Open patch management</a>':'')+
       (!demo && ['admin','operator'].includes(securityInfo?.role) && rebootRequired.has(h.id)?
-        '<a class="button reboot-warning" href="/schedules?reboot='+encodeURIComponent(h.id)+'">Reboot host</a>':'')+'</div>':'');
+        '<a class="button reboot-warning" href="/schedules?reboot='+encodeURIComponent(h.id)+'">Restart host</a>':'')+'</div>':'');
   const form = $('#edit-form');
+  if (h && !demo) mountHostActivityTabs(form,h);
   if (reportedVersion) {
     const version = form.elements.osVersion;
     const source = form.querySelector('[data-os-version-source]');
@@ -794,7 +953,7 @@ document.addEventListener('click', event => {
     'refresh-rollout':()=>refreshRolloutView(),
     'refresh-dashboard':()=>refreshDashboard(),
     'clear-filters':()=>{filters={};searchQuery='';hostPage=1;render();},
-    'agent-filter':()=>go('agents',{agent:agents[Number(a)]}),
+    'agent-filter':()=>go('agents',{agent:agentViewStates[Number(a)]}),
     'host-page':()=>{hostPage=Number(a);updateHostResults();},
     'history-page':()=>{historyPage=Number(a);render();},
     'agent-host':()=>{
@@ -806,6 +965,7 @@ document.addEventListener('click', event => {
     'host-new':()=>hostForm(),
     'hosts-bulk':()=>bulkHostsForm(),
     'host':()=>hostForm(d.hosts.find(h=>h.id===a)),
+    'inventory-scan':()=>queueInventoryScanForm(d.hosts.find(h=>h.id===a)),
     'remove-host':()=>removeHostForm(d.hosts.find(h=>h.id===a)),
     'force-removal':()=>forceRemovalForm(d.hosts.find(h=>h.id===a)),
     'import':()=>importForm(),

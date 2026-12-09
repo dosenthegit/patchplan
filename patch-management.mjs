@@ -28,7 +28,8 @@ const base = registeredRunners => `
       json_extract(h.value,'$.env') AS env, json_extract(h.value,'$.group') AS host_group
     FROM rollout_workspace w, json_each(w.payload,'$.hosts') h WHERE w.id=1
   ), snapshots AS (
-    SELECT h.*,i.channel,i.received,i.update_state,i.payload,
+    SELECT h.*,i.channel,i.received,i.update_state,i.payload,i.scan_error_at,
+      json_extract(i.payload,'$.truncated') AS truncated,
       EXISTS(SELECT 1 FROM schedule_result q WHERE q.host=i.host AND q.channel=i.channel
         AND q.finished>i.received AND q.state IN (${inventoryChangingStates})) AS needs_scan,
       EXISTS(SELECT 1 FROM (${registeredRunners}) a WHERE a.host=i.host AND a.channel=i.channel) AS registered
@@ -37,7 +38,7 @@ const base = registeredRunners => `
       AND (:distribution='' OR host_distribution(h.os,(${distributionReport}))=:distribution)
       AND (:host='' OR h.host=:host) AND (:group='' OR h.host_group=:group) AND (:channel='' OR i.channel=:channel)
   ), reported AS MATERIALIZED (
-    SELECT s.host,s.host_name,s.os,s.site,s.env,s.host_group,s.channel,s.received,s.update_state,s.registered,s.needs_scan,
+    SELECT s.host,s.host_name,s.os,s.site,s.env,s.host_group,s.channel,s.received,s.update_state,s.registered,s.needs_scan,s.scan_error_at,s.truncated,
       coalesce(json_extract(u.value,'$.id'),'') AS reported_id,
       coalesce(nullif(json_extract(u.value,'$.id'),''), json_extract(u.value,'$.name'),'') AS package,
       coalesce(nullif(json_extract(u.value,'$.name'),''), json_extract(u.value,'$.id'),'') AS display_name,
@@ -49,7 +50,7 @@ const base = registeredRunners => `
       coalesce(json_extract(u.value,'$.category'),'') AS category,'' AS candidate,'offered' AS kind
     FROM snapshots s, json_each(s.payload,'$.updates') u
   ), repo_differences AS (
-    SELECT s.host,s.host_name,s.os,s.site,s.env,s.host_group,s.channel,s.received,s.update_state,s.registered,s.needs_scan,
+    SELECT s.host,s.host_name,s.os,s.site,s.env,s.host_group,s.channel,s.received,s.update_state,s.registered,s.needs_scan,s.scan_error_at,s.truncated,
       '' AS reported_id,
       json_extract(p.value,'$.name') AS package,json_extract(p.value,'$.name') AS display_name,
       json_extract(p.value,'$.installed') AS installed,json_extract(p.value,'$.latest') AS version,0 AS security,0 AS reboot,
@@ -61,19 +62,21 @@ const base = registeredRunners => `
       AND coalesce(json_extract(p.value,'$.installed'),'')<>''
       AND coalesce(json_extract(p.value,'$.latest'),'')<>''
       AND NOT EXISTS (
-        SELECT 1 FROM reported r WHERE r.host=s.host AND r.channel=s.channel AND
-          (r.package=json_extract(p.value,'$.name') OR (
-            instr(json_extract(p.value,'$.name'),':')>0 AND r.installed=json_extract(p.value,'$.installed')
-            AND r.package=substr(json_extract(p.value,'$.name'),1,instr(json_extract(p.value,'$.name'),':')-1)
-          ))
+        SELECT 1 FROM reported r WHERE r.host=s.host AND r.channel=s.channel
+          AND r.package=json_extract(p.value,'$.name')
       )
+      AND (instr(json_extract(p.value,'$.name'),':')=0 OR NOT EXISTS (
+        SELECT 1 FROM reported r WHERE r.host=s.host AND r.channel=s.channel
+          AND r.package=substr(json_extract(p.value,'$.name'),1,instr(json_extract(p.value,'$.name'),':')-1)
+          AND r.installed=json_extract(p.value,'$.installed')
+      ))
   ), offers AS (
     SELECT * FROM reported
     UNION ALL SELECT * FROM repo_differences
   )
 `;
 
-const eligible = o => o.kind==='offered' && o.registered && ['ok','partial'].includes(o.update_state)
+const eligible = o => o.kind==='offered' && o.registered && o.update_state==='ok' && o.scan_error_at==null && !o.truncated
   && (o.channel==='linux'?o.os==='Linux':o.os==='Windows') && o.reported_id === o.package && isPatchPackage(o.channel,o.package);
 
 const asTargets = (rows, now) => {
@@ -89,7 +92,7 @@ const asTargets = (rows, now) => {
       host:row.host, name:row.host_name, os:row.os, site:row.site, env:row.env, group:row.host_group,
       installed:row.installed, category:row.category, version:row.version, source:row.source, candidate:row.candidate, kind:row.kind, received:row.received, reboot:variants.some(v=>v.reboot),
       selectable:eligible(row) && !duplicate && !stale && !row.needs_scan,
-      reason:row.kind==='repository'?repoNote:row.needs_scan?'Waiting for inventory after maintenance':stale?'Report older than 12 hours. Request a new scan.':duplicate?'Multiple package versions on the same host':!row.registered?'No registered agent':
+      reason:row.kind==='repository'?repoNote:row.scan_error_at!=null?'Latest inventory scan failed':row.needs_scan?'Waiting for inventory after maintenance':stale?'Report older than 12 hours. Request a new scan.':duplicate?'Multiple package versions on the same host':!row.registered?'No registered agent':
         row.reported_id !== row.package || !isPatchPackage(row.channel,row.package)?'No unambiguous package ID':!eligible(row)?'Review the inventory scan':''
     };
   });

@@ -13,6 +13,12 @@ runner = importlib.machinery.SourceFileLoader("runner", str(agents / "patchplan-
 
 
 class PackageManagers(unittest.TestCase):
+    def test_patch_result_is_bounded_for_agent_report_transport(self):
+        value = runner.result("installed", "m" * 10000, "x" * 30000)
+        self.assertLessEqual(len(value["message"].encode()), 5000)
+        self.assertLessEqual(len(value["installed"].encode()), 15020)
+        self.assertTrue(value["installed"].endswith("... (truncated)"))
+
     def test_selects_manager_from_distribution(self):
         for distro, executable in (("alpine", "apk"), ("opensuse-leap", "zypper"), ("opensuse-tumbleweed", None)):
             with patch.object(inventory, "os_release", return_value={"ID": distro}), patch.object(inventory.shutil, "which", side_effect=lambda binary: "/usr/bin/" + binary):

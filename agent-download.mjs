@@ -1,4 +1,5 @@
 import { lookup } from 'node:dns/promises';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { InputError } from './schedule.mjs';
@@ -9,6 +10,26 @@ const windows = {directory:'windows',bootstrap:'Get-PatchplanAgent.ps1',
   files:['Install-Runner.ps1','Inventory.ps1','Runner.ps1','Transport.ps1']};
 const channels = new Map([['linux',linux],['windows-update',windows],['winget',windows]]);
 const read = (platform,file) => readFileSync(new URL('./agents/'+platform.directory+'/'+file,import.meta.url));
+const goArtifactCache = new Map();
+
+export function goAgentBinary(architecture) {
+  if (!['amd64','arm64'].includes(architecture)) throw new InputError('Unsupported Go agent architecture.');
+  let body=goArtifactCache.get(architecture);
+  if (!body) {
+    body=readFileSync(new URL('./agents/go/build/patchplan-agent-linux-'+architecture,import.meta.url));
+    goArtifactCache.set(architecture,body);
+  }
+  return {body,sha256:createHash('sha256').update(body).digest('hex')};
+}
+
+export function goAgentManifest(architecture,version) {
+  const {sha256}=goAgentBinary(architecture);
+  const serviceFiles=['patchplan-agent-go.service','patchplan-agent-go.timer','patchplan-agent-go.openrc',
+    'patchplan-agent-go-rollback.service','patchplan-agent-go-rollback.timer','patchplan-agent-go-rollback.openrc',
+    'patchplan-agent-go-rollback.sh','patchplan-agent-go-rollback-openrc.sh'];
+  return {version,channel:'linux',runtime:'go',architecture,sha256,
+    serviceFiles:Object.fromEntries(serviceFiles.map(file=>[file,read({directory:'go'},file).toString('base64')]))};
+}
 
 export function agentBootstrap(channel, origin) {
   const platform = channels.get(channel);

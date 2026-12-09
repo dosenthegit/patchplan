@@ -1,7 +1,7 @@
 param([Parameter(Mandatory)][string]$Config, [switch]$InventoryOnly)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
-$agentVersion = '2.0.81'
+$agentVersion = '2.0.98'
 $script:runnerLog = $null
 $script:runnerStage = 'startup'
 
@@ -37,8 +37,8 @@ function Write-RunnerFailure([System.Management.Automation.ErrorRecord]$Failure)
     } catch { <# Keep the original error visible to Task Scheduler. #> }
 }
 
-function New-Result([string]$State, [string]$Message, [string]$Installed='', [bool]$Reboot=$false) {
-    return @{state=$State; message=$Message; installed=$Installed; reboot=$Reboot}
+function New-Result([string]$State, [string]$Message, [string]$Installed='', [bool]$Reboot=$false, [string]$PackageOutput='') {
+    return @{state=$State; message=$Message; installed=$Installed; reboot=$Reboot; packageOutput=$PackageOutput}
 }
 
 function Invoke-JobApi([string]$Operation, [hashtable]$Payload) {
@@ -334,6 +334,7 @@ function Update-WinGetPackages([string[]]$Packages, [string[]]$Excluded = @()) {
     $before = Get-WinGetInventory
     $requests = if (@($Packages).Count -gt 0) { $Packages } elseif (@($Excluded | Where-Object { $_ }).Count) { @($before.Keys | Where-Object { $_ -notin $Excluded }) } else { '*' }
     $notes = [Collections.Generic.List[string]]::new()
+    $packageOutput = ''
     $attempts = 0
     $failures = 0
     $success = 0
@@ -345,14 +346,18 @@ function Update-WinGetPackages([string[]]$Packages, [string[]]$Excluded = @()) {
         $attempts++
         $attempt = Invoke-WinGet $argsForWinGet
         $hex = '{0:X8}' -f ([int32]$attempt.code)
+        $packageOutput += "WinGet $pkg (0x$hex)`n$($attempt.log)`n"
+        if ($packageOutput.Length -gt 15000) {
+            $packageOutput = "[Earlier output omitted]`n" + $packageOutput.Substring($packageOutput.Length - 14970)
+        }
         if ($attempt.code -eq 0) { $success++; $notes.Add("WinGet $pkg reported success.") }
         elseif ($hex -eq '8A15002B') { $notes.Add("WinGet $pkg found no applicable upgrade.") }
-        else { $failures++; $notes.Add("WinGet $pkg exited with 0x$hex.`n$($attempt.log)") }
+        else { $failures++; $notes.Add("WinGet $pkg exited with 0x$hex.") }
     }
     try { $after = Get-WinGetInventory }
     catch {
         $notes.Add($_.Exception.Message)
-        return New-Result 'action' ($notes -join "`n")
+        return New-Result 'action' ($notes -join "`n") -PackageOutput $packageOutput
     }
     $changes = @(foreach ($pkg in ($after.Keys | Sort-Object)) {
         if (($Packages.Count -eq 0 -or $pkg -in $Packages) -and $before[$pkg] -ne $after[$pkg]) {
@@ -364,9 +369,9 @@ function Update-WinGetPackages([string[]]$Packages, [string[]]$Excluded = @()) {
         elseif ($success) {'action'} else {'noop'}
     if ($success -and -not $changes.Count) { $notes.Add('The WinGet export could not confirm any version changes.') }
     if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') {
-        return New-Result $state ($notes -join "`n") ($changes -join "`n") $true
+        return New-Result $state ($notes -join "`n") ($changes -join "`n") $true $packageOutput
     }
-    return New-Result $state ($notes -join "`n") ($changes -join "`n")
+    return New-Result $state ($notes -join "`n") ($changes -join "`n") -PackageOutput $packageOutput
 }
 
 function Import-PatchplanWinGetModule {
@@ -468,6 +473,9 @@ try {
             $entry.result = New-Result 'unknown' 'The run was interrupted. Check update status manually before releasing the host.'
         } else {
             $entry.result = New-Result $raw.result.state $raw.result.message $raw.result.installed $raw.result.reboot
+            if ($raw.result.PSObject.Properties['packageOutput']) {
+                $entry.result.packageOutput = $raw.result.packageOutput
+            }
         }
         $entry.phase = 'result'
         Save-Journal $entry
@@ -478,11 +486,17 @@ try {
     if ($raw) {
         $job = $raw.job
     } else {
-        $reply = Invoke-JobApi 'poll' @{agentVersion=$agentVersion;packageExceptions=$true;wantInstalledPackages=$true;reserveJob=$true;supportsRemoval=$true}
+        $reply = Invoke-JobApi 'poll' @{agentVersion=$agentVersion;inventoryAttemptProtocol=$true;packageExceptions=$true;wantInstalledPackages=$true;reserveJob=$true;supportsRemoval=$true}
         if ($reply.PSObject.Properties['agentUpdateAvailable'] -and $reply.agentUpdateAvailable) {
             try { if (Update-AgentRuntime) { return } } catch { Write-RunnerFailure $_ }
         }
         if ($null -eq $reply.job -and -not $reply.PSObject.Properties['removal'] -and $reply.PSObject.Properties['inventoryDue'] -and $reply.inventoryDue) {
+            $attempt = if ($reply.PSObject.Properties['inventoryAttempt']) { $reply.inventoryAttempt } else { $null }
+            if ($attempt) {
+                $start = Invoke-JobApi 'poll' @{inventoryStart=$attempt}
+                if (-not $start.inventoryStartAccepted) { return }
+            }
+            $scanFailure = $null
             try {
                 $executable = (Get-Process -Id $PID).Path
                 $configLiteral = $Config.Replace("'","''")
@@ -494,11 +508,17 @@ try {
                 if ($scan.code -ne 0 -or -not $scan.out.Trim()) { throw 'The agent received no inventory results.' }
                 $snapshot = ConvertFrom-Json -InputObject $scan.out
             } catch {
-                $snapshot = @{system=@{hostname=[Environment]::MachineName};updates=@();repos=@();total=0
-                    updateState='error';repoState='error';packageComparison=$true;installedPackages=@{state='error';total=0;rows=@()};notes=@('The inventory scan failed or timed out.')}
+                $scanFailure = [string]$_.Exception.Message
+                if (-not $scanFailure) { $scanFailure = 'The inventory scan failed or timed out.' }
+                if ($scanFailure.Length -gt 900) { $scanFailure = $scanFailure.Substring(0,900) }
+                Write-RunnerLog 'inventory-failed' @{message=$scanFailure}
             }
-            $reply = Invoke-JobApi 'poll' @{inventory=$snapshot;packageExceptions=$true;wantInstalledPackages=$true;reserveJob=$true;supportsRemoval=$true}
-            if ($reply.PSObject.Properties['inventoryAccepted'] -and $reply.inventoryAccepted -eq $false) {
+            $inventoryPayload = @{packageExceptions=$true;wantInstalledPackages=$true;reserveJob=$true;supportsRemoval=$true}
+            if ($attempt) { $inventoryPayload.inventoryAttempt = $attempt }
+            if ($scanFailure) { $inventoryPayload.inventoryFailure = $scanFailure }
+            else { $inventoryPayload.inventory = $snapshot }
+            $reply = Invoke-JobApi 'poll' $inventoryPayload
+            if (-not $reply.PSObject.Properties['inventorySuperseded'] -and $null -eq $scanFailure -and $reply.PSObject.Properties['inventoryAccepted'] -and $reply.inventoryAccepted -eq $false) {
                 Write-Warning 'Patchplan rejected the inventory report.'
             }
         }

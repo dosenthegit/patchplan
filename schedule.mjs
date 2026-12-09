@@ -1,7 +1,7 @@
 import { timeZone } from './timezone.mjs';
 import { vulnerabilities } from './vulnerabilities.mjs';
 import { patchManagement, patchChannels, isPatchPackage } from './patch-management.mjs';
-import { inventories, normalizeInventory } from './inventory.mjs';
+import { inventories, normalizeInventory, completeInventory, inventoryMaxAge } from './inventory.mjs';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
@@ -49,7 +49,7 @@ function packageSelection(action, input) {
   return selected;
 }
 
-export function scheduler(db, clock = Date.now, {enterprise = false, agentRelease, autoUpdate = false, runtimeBundle, centralTrivy = false} = {}) {
+export function scheduler(db, clock = Date.now, {enterprise = false, agentRelease, autoUpdate = false, runtimeBundle, goRuntimeBundle, centralTrivy = false} = {}) {
   db.exec('PRAGMA foreign_keys=ON;');
   db.exec(readFileSync(new URL('./drizzle/0001_scheduler.sql', import.meta.url), 'utf8'));
   const query = sql => db.prepare(sql);
@@ -104,12 +104,57 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
   if (!query('PRAGMA table_info(runner_inventory)').all().some(column=>column.name==='scan_requested')) {
     db.exec('ALTER TABLE runner_inventory ADD COLUMN scan_requested INTEGER');
   }
+  const inventoryColumns=new Set(query('PRAGMA table_info(runner_inventory)').all().map(column=>column.name));
+  if (!inventoryColumns.has('scan_error')) db.exec('ALTER TABLE runner_inventory ADD COLUMN scan_error TEXT');
+  if (!inventoryColumns.has('scan_error_at')) db.exec('ALTER TABLE runner_inventory ADD COLUMN scan_error_at INTEGER');
+  if (!inventoryColumns.has('scan_started_at')) db.exec('ALTER TABLE runner_inventory ADD COLUMN scan_started_at INTEGER');
+  if (!inventoryColumns.has('scan_attempt')) db.exec('ALTER TABLE runner_inventory ADD COLUMN scan_attempt TEXT');
+  if (!inventoryColumns.has('scan_offered_at')) db.exec('ALTER TABLE runner_inventory ADD COLUMN scan_offered_at INTEGER');
+  function queueInventory(host, channel, now) {
+    query(`INSERT INTO runner_inventory (host,channel,received,update_state,total,payload,scan_requested)
+      VALUES(?,?,0,'unknown',0,'{"system":{},"updates":[],"repos":[],"notes":[]}',?)
+      ON CONFLICT(host,channel) DO UPDATE SET scan_requested=excluded.scan_requested,
+        scan_started_at=NULL,scan_attempt=NULL,scan_offered_at=NULL`).run(host,channel,now);
+    query(`UPDATE schedule_result SET reservation=NULL,reservation_expires=NULL
+      WHERE host=? AND channel=? AND state='waiting' AND reservation IS NOT NULL AND run_id IN
+        (SELECT id FROM schedule_run WHERE action IN ('linux','windows-update','winget'))`).run(host,channel);
+  }
+  function inventoryAttempt(runner) {
+    return query('SELECT scan_attempt,scan_offered_at,scan_started_at FROM runner_inventory WHERE host=? AND channel=?')
+      .get(runner.host,runner.channel);
+  }
+  function offerInventory(runner, now) {
+    const current=inventoryAttempt(runner);
+    if (current?.scan_attempt) return current.scan_attempt;
+    const id=randomUUID();
+    query(`INSERT INTO runner_inventory (host,channel,received,update_state,total,payload,scan_attempt,scan_offered_at)
+      VALUES(?,?,0,'unknown',0,'{"system":{},"updates":[],"repos":[],"notes":[]}',?,?)
+      ON CONFLICT(host,channel) DO UPDATE SET scan_attempt=excluded.scan_attempt,
+        scan_offered_at=excluded.scan_offered_at,scan_started_at=NULL`).run(runner.host,runner.channel,id,now);
+    return id;
+  }
+
+  db.exec(`CREATE TABLE IF NOT EXISTS host_agent_event (
+    id INTEGER PRIMARY KEY, host TEXT NOT NULL, channel TEXT NOT NULL,
+    recorded INTEGER NOT NULL, kind TEXT NOT NULL, message TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS host_agent_event_recent ON host_agent_event(host,id DESC)`);
+  function recordAgentEvent(runner, now, kind, message) {
+    query('INSERT INTO host_agent_event(host,channel,recorded,kind,message) VALUES(?,?,?,?,?)')
+      .run(runner.host,runner.channel,now,kind,text(message,1200));
+    query(`DELETE FROM host_agent_event WHERE host=? AND id IN (
+      SELECT id FROM host_agent_event WHERE host=? ORDER BY id DESC LIMIT -1 OFFSET 50
+    )`).run(runner.host,runner.host);
+  }
   transaction(()=>{
     const columns = new Set(query('PRAGMA table_info(schedule_runner)').all().map(row=>row.name));
     if (!columns.has('agent_version')) db.exec('ALTER TABLE schedule_runner ADD COLUMN agent_version TEXT');
     if (!columns.has('update_requested')) db.exec('ALTER TABLE schedule_runner ADD COLUMN update_requested INTEGER');
+    if (!columns.has('agent_runtime')) db.exec("ALTER TABLE schedule_runner ADD COLUMN agent_runtime TEXT NOT NULL DEFAULT 'legacy'");
+    query(`UPDATE schedule_runner SET agent_runtime=CASE WHEN channel='linux' THEN 'python' ELSE 'powershell' END
+      WHERE agent_runtime='legacy'`).run();
   });
-  const registeredRunners=`SELECT r.host,r.channel,r.last_seen,r.agent_version,r.update_requested FROM schedule_runner r
+  const registeredRunners=`SELECT r.host,r.channel,r.last_seen,r.agent_version,r.update_requested,r.agent_runtime FROM schedule_runner r
     WHERE EXISTS(SELECT 1 FROM agent_identity i WHERE i.host=r.host AND i.channel=r.channel)=${Number(enterprise)}`;
   db.exec(readFileSync(new URL('./drizzle/0009_host_boot.sql',import.meta.url),'utf8'));
   db.exec(`INSERT INTO host_boot(host,boot)
@@ -158,6 +203,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
 
   const removing = host => Boolean(query('SELECT 1 FROM host_removal WHERE host=?').get(host));
   const blocking = host => Boolean(query("SELECT 1 FROM schedule_result WHERE host=? AND state IN ('running','unknown') LIMIT 1").get(host));
+  const maintenanceRunning = host => Boolean(query("SELECT 1 FROM schedule_result WHERE host=? AND state='running' AND channel<>'trivy' LIMIT 1").get(host));
 
   function rebootRequiredHosts() {
     const rows = query(`
@@ -178,12 +224,26 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
     return hosts().filter(host=>recorded.has(host.id)).map(host=>host.id);
   }
 
+  function verificationState(row, now) {
+    if (row.inventory_scan_started_at!=null) return 'scanning';
+    if (row.inventory_scan_requested!=null || row.inventory_scan_offered_at!=null) return 'requested';
+    if (row.inventory_scan_error_at>row.finished) return 'failed';
+    if (row.inventory_received<=row.finished || row.inventory_received==null) return 'needed';
+    if (now-row.inventory_received>inventoryMaxAge) return 'needed';
+    return row.inventory_state==='ok' && row.inventory_truncated!==1 ? 'fresh' : 'incomplete';
+  }
+
   function rolloutStatuses(now) {
     const scans = inventory.dashboard({rollout:true}).details;
     const runners = Map.groupBy(listRunners(),row=>row.host);
     const restarts = new Set(rebootRequiredHosts());
     const boots = new Map(query('SELECT host,boot FROM host_boot').all().map(row=>[row.host,row.boot]));
-    const work = Map.groupBy(query("SELECT host,state FROM schedule_result WHERE state IN ('running','unknown')").all(),row=>row.host);
+    const work = Map.groupBy(query(`SELECT q.host,q.state,q.finished,i.received AS inventory_received,
+      i.update_state AS inventory_state,i.scan_requested AS inventory_scan_requested,i.scan_started_at AS inventory_scan_started_at,i.scan_offered_at AS inventory_scan_offered_at,
+      i.scan_error AS inventory_scan_error,i.scan_error_at AS inventory_scan_error_at,
+      json_extract(i.payload,'$.truncated') AS inventory_truncated
+      FROM schedule_result q LEFT JOIN runner_inventory i ON i.host=q.host AND i.channel=q.channel
+      WHERE q.state IN ('running','unknown')`).all(),row=>row.host);
     const latest = Map.groupBy(query(`
       SELECT host,channel,state,finished,action,report FROM (
         SELECT q.host,q.channel,q.state,q.finished,r.action,q.report,ROW_NUMBER() OVER (
@@ -210,33 +270,47 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
       if (issue?.report) {
         try { reportedError = JSON.parse(issue.report)?.message || ''; } catch {}
       }
-      const status = (state,reason,verified=null) => ({
+      const status = (state,reason,verified=null,nextAction='') => ({
         host:scan.id,os:scan.os,state,reason,verified,pilotGate:gates.get(scan.id),reportedOsVersion:scan.reportedOsVersion,
-        reportedOsName:scan.reportedOsName,
-        offers:scan.offers,awaitingScan:scan.awaitingScan,inventoryIssues:scan.inventoryIssues,
+        reportedOsName:scan.reportedOsName,nextAction,
+        offers:scan.offers,awaitingScan:scan.awaitingScan,inventoryIssues:scan.inventoryIssues,inventoryEvidence:scan.inventoryEvidence,
         error:state==='Verified' ? '' : [
           reason,
           reportedError && reportedError !== reason ? reportedError : '',
-          scan.offers && reason!=='Patch updates are available.' ? 'Patch updates are available.' : '',
-          scan.awaitingScan ? 'Update offers are from the previous report. Waiting for a new scan after maintenance.' : ''
+          scan.awaitingScan ? 'Some update offers are from an earlier or incomplete report.' : ''
         ].filter(Boolean).join(' ')
       });
-      if (active.some(row=>row.state==='unknown')) return status('Action required','A maintenance job has no confirmed result.');
-      if (active.some(row=>row.state==='running')) return status('Started','Maintenance is in progress.');
+      const interrupted=active.find(row=>row.state==='unknown');
+      if (interrupted) {
+        const evidence=verificationState(interrupted,now);
+        const messages={
+          failed:['The latest inventory scan failed.','Queue another inventory scan'],
+          fresh:['A complete inventory is ready for review.','Review inventory and confirm the host is idle before release'],
+          scanning:['Scan requested · awaiting report.','Wait for the inventory report'],
+          requested:['Inventory scan queued.','Wait for agent contact'],
+          incomplete:['The latest inventory report is incomplete.','Queue another inventory scan'],
+          needed:['A current inventory is required.','Queue an inventory scan']
+        };
+        const [reason,next]=messages[evidence];
+        return status('Verification pending',reason+' Maintenance remains paused.',null,next);
+      }
+      if (active.some(row=>row.state==='running')) return status('Maintenance in progress','A maintenance job is running.');
       if (!agents.length) return status('Planned','No agent is registered.');
-      if (restarts.has(scan.id)) return status('Action required','The host requires a reboot.');
+      if (restarts.has(scan.id)) return status('Restart required','The agent reported a pending restart.',null,'Schedule a restart');
       if (unresolved.some(row=>row.state==='failed')) return status('Failed','A maintenance job failed.');
       if (unresolved.length) return status('Action required','A maintenance job needs attention.');
       if (!agents.some(row=>row.channel===required)) return status('Action required','The required operating system agent is missing.');
-      if (agents.some(row=>row.last_seen && now-row.last_seen>timeout)) return status('Action required','An agent has stopped reporting.');
-      if (!agents.some(row=>row.last_seen)) return status('Started','Waiting for the first agent contact.');
-      if (scan.scanFailed) return status('Action required','A patch inventory scan could not be completed.');
-      if (scan.status==='pending') return status('Action required','Patch updates are available.');
+      if (agents.some(row=>row.last_seen && now-row.last_seen>timeout)) return status('Action required','An agent has stopped reporting.',null,'Check agent connectivity');
+      if (!agents.some(row=>row.last_seen)) return status('Awaiting first contact','No registered agent has contacted Patchplan yet.');
+      if (scan.scanFailed) return status('Action required','A patch inventory scan could not be completed.',null,'Review the scan error and queue another scan');
+      if (scan.status==='pending') return !scan.currentOffers ? status('Awaiting inventory','Review the reported offers after a complete inventory.',null,'Queue an inventory scan') :
+        status('Action required','Patch updates are available.',null,'Review available updates');
       if (scan.complete && agents.every(row=>row.last_seen)) {
-        return status('Verified','Agent contact and patch inventory are current.',scan.received);
+        return status('Verified','All expected channels have current inventory and report no updates.',
+          Math.max(...scan.inventoryEvidence.map(item=>item.received ?? 0)));
       }
-      if (agents.some(row=>!row.last_seen)) return status('Installed','Waiting for first contact from a registered agent.');
-      return status('Installed','Waiting for a complete and current patch inventory.');
+      if (agents.some(row=>!row.last_seen)) return status('Awaiting first contact','A registered channel has yet to contact Patchplan.');
+      return status('Awaiting inventory','A complete and current patch inventory is required.',null,'Queue an inventory scan');
     });
     return {statuses,rebootRequired:[...restarts]};
   }
@@ -247,7 +321,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
     workspace.hosts=workspace.hosts.filter(host=>host.id!==request.host);
     (workspace.history ??= []).unshift({time:new Date(now).toISOString(),title:forced?'Host force-removed':'Host removed',detail:request.hostname});
     query('UPDATE rollout_workspace SET revision=revision+1,payload=? WHERE id=1').run(JSON.stringify(workspace));
-    for (const table of ['schedule_runner','agent_identity','agent_enrollment','runner_inventory','host_boot','trivy_scan','offer_history']) {
+    for (const table of ['schedule_runner','agent_identity','agent_enrollment','runner_inventory','host_boot','trivy_scan','offer_history','host_agent_event']) {
       query('DELETE FROM '+table+' WHERE host=?').run(request.host);
     }
     const affected=query(`SELECT p.id,p.targets FROM schedule_plan p WHERE p.deleted=0
@@ -460,12 +534,20 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
 
   function tick(now = clock()) {
     transaction(() => {
+      query(`UPDATE runner_inventory SET scan_requested=NULL,scan_started_at=NULL,scan_attempt=NULL,scan_offered_at=NULL,
+        scan_error=CASE WHEN scan_started_at IS NULL THEN 'The agent did not confirm the scan start within 30 minutes.'
+          ELSE 'The agent did not report inventory within 30 minutes of starting the scan.' END,scan_error_at=?
+        WHERE COALESCE(scan_started_at,scan_offered_at)<?`).run(now,now-30*minute);
       query(`UPDATE schedule_result SET state='failed',finished=?,reservation=NULL,report=?
         WHERE state='running' AND channel='trivy' AND NOT EXISTS (
           SELECT 1 FROM trivy_scan s WHERE s.host=schedule_result.host AND s.lease=schedule_result.reservation AND s.expires>?
         )`).run(now,JSON.stringify({message:'Trivy scan expired before a result was received.'}),now);
-      query("UPDATE schedule_result SET state='unknown',finished=?,report=? WHERE state='running' AND channel<>'trivy' AND started < ?")
-        .run(now,JSON.stringify({message:'The agent provided no final result within 12 hours. Check the host before rescheduling.'}),now-12*60*minute);
+      const interrupted=query(`UPDATE schedule_result SET state='unknown',finished=?,report=?
+        WHERE state='running' AND channel<>'trivy' AND started<? RETURNING host,channel`)
+        .all(now,JSON.stringify({message:'The agent provided no final result within 12 hours. Check the host before rescheduling.'}),now-12*60*minute);
+      for (const row of interrupted) {
+        queueInventory(row.host,row.channel,now);
+      }
       query("UPDATE schedule_result SET state='missed',finished=? WHERE state='waiting' AND run_id IN (SELECT id FROM schedule_run WHERE deadline <= ?)").run(now,now);
       reviewPilots(now);
       const due = query('SELECT * FROM schedule_plan WHERE cancelled=0 AND deleted=0 AND next_due <= ?').all(now);
@@ -516,7 +598,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
         const waiting=query(`SELECT 1 FROM schedule_run r WHERE r.id=? AND EXISTS(SELECT 1 FROM schedule_pilot p JOIN schedule_result pilot ON pilot.run_id=p.run_id AND pilot.host=p.host
               LEFT JOIN runner_inventory i ON i.host=p.host AND i.channel=pilot.channel
               WHERE p.run_id=r.id AND (pilot.state NOT IN ('verified','installed','noop') OR i.received IS NULL OR i.received<=pilot.finished
-                OR i.update_state<>'ok' OR json_extract(i.payload,'$.truncated')=1 OR (json_array_length(r.packages)=0 AND i.total>0)
+                OR i.update_state<>'ok' OR i.scan_error_at IS NOT NULL OR json_extract(i.payload,'$.truncated')=1 OR (json_array_length(r.packages)=0 AND i.total>0)
                 OR EXISTS(SELECT 1 FROM json_each(i.payload,'$.updates') u JOIN json_each(r.packages) k
                   ON lower(k.value) IN (lower(json_extract(u.value,'$.id')),lower(json_extract(u.value,'$.name'))))
                 OR (json_extract(pilot.report,'$.reboot')=1 AND COALESCE(json_extract(i.payload,'$.system.boot'),0)<=pilot.finished)))`).get(gate.id);
@@ -552,16 +634,54 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
         return removalPoll(runner,now,body,removal);
       }
       if (body.claim !== undefined) return confirmReservation(runner, now, body.claim);
-      let inventoryAccepted;
-      if (body.inventory !== undefined) {
-        const snapshot = normalizeInventory(body.inventory);
-        if (snapshot) inventory.save(runner,snapshot,now);
-        inventoryAccepted = Boolean(snapshot);
+      const hasResult=body.inventory!==undefined || body.inventoryFailure!==undefined;
+      const attempt=inventoryAttempt(runner);
+      if (body.inventoryStart!==undefined) {
+        const accepted=Boolean(!hasResult && attempt?.scan_attempt && body.inventoryStart===attempt.scan_attempt);
+        if (accepted) query(`UPDATE runner_inventory SET scan_started_at=COALESCE(scan_started_at,?)
+          WHERE host=? AND channel=?`).run(now,runner.host,runner.channel);
+        return {job:null,inventoryStartAccepted:accepted};
       }
-      const inventoryFields = { inventoryDue:inventory.due(runner,now,body), inventoryAccepted };
+      if (hasResult && (body.inventoryAttempt!==undefined || body.inventoryAttemptProtocol===true || attempt?.scan_attempt) &&
+          (!attempt?.scan_attempt || body.inventoryAttempt!==attempt.scan_attempt || attempt.scan_started_at==null)) {
+        return {job:null,inventoryAccepted:false,inventorySuperseded:true};
+      }
+      let inventoryAccepted, inventoryFailureRecorded;
+      if (hasResult) {
+        const snapshot=body.inventory===undefined ? null : normalizeInventory(body.inventory);
+        if (snapshot && body.inventoryFailure===undefined) {
+          inventory.save(runner,snapshot,now);
+          recordAgentEvent(runner,now,'inventory',['Inventory: '+snapshot.updateState,...snapshot.notes].join('\n'));
+          inventoryAccepted=true;
+        } else {
+          const failure=body.inventory===undefined ? text(body.inventoryFailure,900) : '';
+          const message=failure ? 'The agent could not complete the package inventory scan: '+failure :
+            'Inventory report rejected: the submitted data does not match the inventory format.';
+          inventory.fail(runner,message,now);
+          recordAgentEvent(runner,now,'inventory failure',message);
+          inventoryAccepted=false;
+          inventoryFailureRecorded=true;
+        }
+      }
+      if (body.agentRecovery?.journalInvalid===true && runner.channel==='linux' && runner.agent_runtime==='go') {
+        query(`UPDATE schedule_result SET state='unknown',finished=?,reservation=NULL,reservation_expires=NULL,report=?
+          WHERE host=? AND channel='linux' AND state='running'`)
+          .run(now,JSON.stringify({message:'The Go agent could not read its local job journal after restarting. Refresh the host inventory and verify the interrupted operation.'}),runner.host);
+        queueInventory(runner.host,runner.channel,now);
+      }
+      const inventoryFields = { inventoryDue:inventory.due(runner,now,body), inventoryAccepted, inventoryFailureRecorded };
       if (inventoryAccepted) reviewPilots(now);
       const candidate=nextJob(runner.host,runner.channel,now);
-      if (!candidate) return { job:null, ...inventoryFields };
+      const patchBlocked=candidate && patchChannels.includes(candidate.action) &&
+        (!inventory.patchReady(runner,now) || inventoryFields.inventoryDue && !inventoryAccepted);
+      if (!candidate || patchBlocked) {
+        if (inventoryFields.inventoryDue && !hasResult) {
+          if (body.inventoryAttemptProtocol===true) inventoryFields.inventoryAttempt=offerInventory(runner,now);
+          else query(`UPDATE runner_inventory SET scan_offered_at=COALESCE(scan_offered_at,?),scan_started_at=COALESCE(scan_started_at,?)
+            WHERE host=? AND channel=? AND scan_requested IS NOT NULL`).run(now,now,runner.host,runner.channel);
+        }
+        return {job:null,...inventoryFields};
+      }
       const job={id:candidate.run_id,action:candidate.action,packages:JSON.parse(candidate.packages),deadline:candidate.deadline};
       if (patchChannels.includes(job.action)) {
         const group=hosts().find(h=>h.id===runner.host)?.group ?? '';
@@ -589,6 +709,15 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
   function confirmReservation(runner, now, claim) {
     const id=text(claim?.id,80), reservation=text(claim?.reservation,64);
     if (!/^[a-f0-9]{32}$/.test(reservation)) return {accepted:false};
+    const pending=query(`SELECT r.action FROM schedule_result q JOIN schedule_run r ON r.id=q.run_id
+      WHERE q.run_id=? AND q.host=? AND q.channel=? AND q.reservation=? AND q.state='waiting' AND q.reservation_expires>?`)
+      .get(id,runner.host,runner.channel,reservation,now);
+    if (pending && patchChannels.includes(pending.action) &&
+        (!inventory.patchReady(runner,now) || inventory.due(runner,now,{}))) {
+      query(`UPDATE schedule_result SET reservation=NULL,reservation_expires=NULL
+        WHERE run_id=? AND host=? AND reservation=? AND state='waiting'`).run(id,runner.host,reservation);
+      return {accepted:false};
+    }
     const updated=query(`UPDATE schedule_result SET state='running',started=?,reservation_expires=NULL
       WHERE run_id=? AND host=? AND channel=? AND reservation=? AND state='waiting' AND reservation_expires>?`)
       .run(now,id,runner.host,runner.channel,reservation,now);
@@ -608,13 +737,28 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
     const message = text(body.message,6000);
     requireValue(message, 'Provide result details.');
     requireValue(body.state !== 'verified' || run.action === 'reboot', 'Only restart jobs can report a verified restart.');
-    const detail = JSON.stringify({message, installed:text(body.installed,16000), reboot:body.reboot === true});
+    const packageOutput = patchChannels.includes(run.action) && typeof body.packageOutput === 'string'
+      ? body.packageOutput
+        .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,'')
+        .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"']+/gi,'[URL hidden]')
+        .replace(/\x1b[^\r\n]*\x07/g,'')
+        .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g,'')
+        .replace(/\r\n?/g,'\n').trim().slice(-16000)
+      : '';
+    const detail = JSON.stringify({message, installed:text(body.installed,16000), reboot:body.reboot === true,
+      ...(packageOutput ? {packageOutput} : {})});
     const alreadySaved = run.state === body.state && run.report === detail;
-    requireValue(alreadySaved || ['running','unknown'].includes(run.state), 'The job has already finished.');
+    if (!alreadySaved && !['running','unknown'].includes(run.state)) return {ok:true,stale:true};
     transaction(() => {
-      if (!alreadySaved) query('UPDATE schedule_result SET state=?,finished=?,report=? WHERE run_id=? AND host=?')
-        .run(body.state,now,detail,body.id,runner.host);
+      if (!alreadySaved) {
+        query('UPDATE schedule_result SET state=?,finished=?,report=? WHERE run_id=? AND host=?')
+          .run(body.state,now,detail,body.id,runner.host);
+        recordAgentEvent(runner,now,run.action==='reboot'?'restart':'installation',message);
+      }
       query('UPDATE schedule_runner SET last_seen=? WHERE host=? AND channel=?').run(now,runner.host,runner.channel);
+      if (!alreadySaved && body.state==='unknown') {
+        queueInventory(runner.host,runner.channel,now);
+      }
     });
     return { ok:true };
   }
@@ -663,6 +807,17 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
     return host;
   }
 
+  function runtimeHost(auth, fingerprint, channel) {
+    const token = /^Bearer ([a-f0-9]{64})$/.exec(auth ?? '')?.[1];
+    const runner = token && query('SELECT host,channel FROM schedule_runner WHERE token_hash=?').get(digest(token));
+    const identity = runner && query('SELECT fingerprint FROM agent_identity WHERE host=? AND channel=?').get(runner.host,runner.channel);
+    const host = runner?.channel===channel && hosts().find(item=>item.id===runner.host && item.os==='Linux');
+    if (!host || removing(host.id) || (enterprise && (!fingerprint || identity?.fingerprint!==fingerprint)) || (!enterprise && identity)) {
+      throw new InputError('Invalid credentials for the registered Linux host.',401);
+    }
+    return host;
+  }
+
   function enroll(auth, fingerprint, now, channel) {
     return transaction(()=>{
       const entry=enrollmentEntry(auth,fingerprint,now);
@@ -672,8 +827,9 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
       query('DELETE FROM agent_enrollment WHERE host=? AND channel=?').run(entry.host,entry.channel);
       query(`INSERT INTO agent_identity(host,channel,fingerprint) VALUES(?,?,?)
         ON CONFLICT(host,channel) DO UPDATE SET fingerprint=excluded.fingerprint`).run(entry.host,entry.channel,fingerprint);
-      query(`INSERT INTO schedule_runner(host,channel,token_hash,last_seen) VALUES(?,?,?,NULL)
-        ON CONFLICT(host,channel) DO UPDATE SET token_hash=excluded.token_hash,last_seen=NULL,agent_version=NULL,update_requested=NULL`).run(entry.host,entry.channel,digest(token));
+      const runtime=entry.channel==='linux'?'python':'powershell';
+      query(`INSERT INTO schedule_runner(host,channel,token_hash,last_seen,agent_runtime) VALUES(?,?,?,NULL,?)
+        ON CONFLICT(host,channel) DO UPDATE SET token_hash=excluded.token_hash,last_seen=NULL,agent_version=NULL,update_requested=NULL,agent_runtime=excluded.agent_runtime`).run(entry.host,entry.channel,digest(token),runtime);
       query('DELETE FROM runner_inventory WHERE host=? AND channel=?').run(entry.host,entry.channel);
       return {token,host:entry.host,channel:entry.channel};
     });
@@ -687,24 +843,39 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
     return difference>0;
   }
 
+  function goMigrationAvailable(runner) {
+    return runner.channel==='linux' && runner.agent_runtime==='python' &&
+      hosts().some(host=>host.id===runner.host&&host.os==='Linux') && typeof goRuntimeBundle==='function';
+  }
+
   function api(path, method, body, auth, parameters, fingerprint = '', secure = false) {
     const now = clock();
     if (path === '/api/runner/enroll' && method === 'POST') return enroll(auth,fingerprint,now,body.channel);
-    if (path === '/api/runner/poll' || path === '/api/runner/report') {
+    if (path === '/api/runner/poll' || path === '/api/runner/report' || path === '/api/runner/go-stage') {
       const token = /^Bearer ([a-f0-9]{64})$/.exec(auth ?? '')?.[1];
-      const runner = token && query('SELECT host,channel,update_requested FROM schedule_runner WHERE token_hash=?').get(digest(token));
+      const runner = token && query('SELECT host,channel,update_requested,agent_runtime FROM schedule_runner WHERE token_hash=?').get(digest(token));
       const identity=runner && query('SELECT fingerprint FROM agent_identity WHERE host=? AND channel=?').get(runner.host,runner.channel);
       if (!runner || (!enterprise && identity) || (enterprise && (!fingerprint || identity?.fingerprint!==fingerprint ||
           !hosts().some(h=>h.id===runner.host&&(h.os==='Linux'?runner.channel==='linux':windows.includes(runner.channel)))))) {
         throw new InputError('Invalid agent credentials.',401);
       }
       if (method !== 'POST') throw new InputError('Method not allowed.',405);
+      if (path === '/api/runner/go-stage') {
+        requireValue(secure && runner.channel==='linux' && hosts().some(host=>host.id===runner.host&&host.os==='Linux'),
+          'Go agent staging requires an HTTPS registered Linux host.',403);
+        requireValue(typeof goRuntimeBundle==='function' && typeof body.architecture==='string' &&
+          ['amd64','arm64'].includes(body.architecture) && body.version===agentRelease && /^[a-f0-9]{64}$/.test(body.sha256 ?? ''),
+          'Go agent staging metadata is invalid.');
+        const expected=goRuntimeBundle(body.architecture,agentRelease);
+        requireValue(expected.sha256===body.sha256,'Go agent artifact does not match the published image.',409);
+        return {ok:true};
+      }
       if (path.endsWith('/poll') && body.trivy!==undefined) {
         requireValue(runner.channel==='linux' && hosts().some(host=>host.id===runner.host && host.os==='Linux'),
           'Trivy requires a registered Linux agent.');
         requireValue(!removing(runner.host),'The host is being removed.');
         if (body.trivy?.action==='claim') return transaction(()=>{
-          if (blocking(runner.host)) return {id:null};
+          if (maintenanceRunning(runner.host)) return {id:null};
           const job=centralTrivy && nextJob(runner.host,'trivy',now);
           const claim=trivy.claim(runner.host,now,Boolean(job));
           if (claim.id && job) {
@@ -717,31 +888,52 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
         if (!centralTrivy && body.trivy?.action==='report') return transaction(()=>trivy.save(runner.host,body.trivy,now));
         throw new InputError('Invalid Trivy scan operation.');
       }
+      if (path.endsWith('/poll') && body.agentRuntime!==undefined) {
+        const validRuntime=runner.channel==='linux' ? ['legacy','python','go'].includes(body.agentRuntime) : ['legacy','powershell'].includes(body.agentRuntime);
+        requireValue(validRuntime,'Invalid agent runtime identifier for this channel.');
+        query('UPDATE schedule_runner SET agent_runtime=? WHERE host=? AND channel=?').run(body.agentRuntime,runner.host,runner.channel);
+        runner.agent_runtime=body.agentRuntime;
+      }
       if (path.endsWith('/poll') && typeof body.agentVersion==='string' && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(body.agentVersion)) {
         const outdated = newerRelease(body.agentVersion);
+        const keepMigrationRequest=runner.channel==='linux' && runner.agent_runtime==='python' && typeof goRuntimeBundle==='function';
         query(`UPDATE schedule_runner SET agent_version=?,last_seen=?,
-          update_requested=CASE WHEN ? THEN update_requested ELSE NULL END WHERE host=? AND channel=?`)
-          .run(body.agentVersion,now,Number(outdated),runner.host,runner.channel);
+          update_requested=CASE WHEN ? OR (? AND update_requested IS NOT NULL) THEN update_requested ELSE NULL END WHERE host=? AND channel=?`)
+          .run(body.agentVersion,now,Number(outdated),Number(keepMigrationRequest),runner.host,runner.channel);
         if (body.checkAgentUpdate===true) {
           const host = hosts().find(item=>item.id===runner.host);
           const validChannel = host && (host.os==='Linux' ? runner.channel==='linux' : host.os==='Windows' && windows.includes(runner.channel));
           const offered = secure && validChannel && outdated && (autoUpdate || runner.update_requested!=null) &&
             !removing(runner.host) && !blocking(runner.host);
-          return {update:offered ? runtimeBundle(runner.channel,agentRelease) : null};
+          if (!offered) return {update:null};
+          if (runner.agent_runtime==='go') {
+            const architecture=body.architecture;
+            requireValue(runner.channel==='linux' && ['amd64','arm64'].includes(architecture) && typeof goRuntimeBundle==='function',
+              'No Go runtime update is available for this host.');
+            return {update:goRuntimeBundle(architecture,agentRelease)};
+          }
+          return {update:runtimeBundle(runner.channel,agentRelease)};
         }
       }
       if (body.checkAgentUpdate===true) throw new InputError('Invalid agent version.');
       if (path.endsWith('/report')) return report(runner,body,now);
       const reply = poll(runner,now,body);
+      const migrationAllowed=secure && body.agentMigrationBridge===true && body.agentRuntime==='python' &&
+        runner.channel==='linux' && hosts().some(host=>host.id===runner.host&&host.os==='Linux') &&
+        typeof body.agentVersion==='string' && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(body.agentVersion) &&
+        ['amd64','arm64'].includes(body.architecture) && typeof goRuntimeBundle==='function' &&
+        (autoUpdate || runner.update_requested!=null) && !reply.job && !reply.removal && !reply.inventoryDue &&
+        !removing(runner.host) && !blocking(runner.host);
+      if (migrationAllowed) reply.goMigration=goRuntimeBundle(body.architecture,agentRelease);
       const scanCapability = centralTrivy ? body.trivyEvidence : body.trivyAvailable;
       if (runner.channel==='linux' && typeof scanCapability==='boolean' && !reply.removal && !body.claim) {
         trivy.contact(runner.host,scanCapability,now);
-        if (!reply.job && !reply.inventoryDue && !blocking(runner.host) && (trivy.ready(runner.host,now) || centralTrivy && scanCapability && nextJob(runner.host,'trivy',now))) {
+        if (!reply.job && !reply.inventoryDue && !maintenanceRunning(runner.host) && (trivy.ready(runner.host,now) || centralTrivy && scanCapability && nextJob(runner.host,'trivy',now))) {
           reply.trivyDue=true;
           if (centralTrivy) reply.trivyMode='central';
         }
       }
-      if (secure && !reply.job && !reply.removal && !body.claim && newerRelease(body.agentVersion)
+      if (secure && runner.agent_runtime!=='go' && !reply.job && !reply.removal && !body.claim && newerRelease(body.agentVersion)
           && (autoUpdate || runner.update_requested!=null) && !blocking(runner.host) && !removing(runner.host)) reply.agentUpdateAvailable=true;
       return reply;
     }
@@ -788,20 +980,48 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
       }
       if (method==='POST') {
         const host=all.find(item=>item.id===body.host);
-        requireValue(host?.available,'This host needs a registered Linux agent that supports this Trivy scan mode.');
-        requireValue(body.action==='scan','Use Scheduling to manage recurring scans.');
+        requireValue(host,'Linux host not found.',404);
+        requireValue(['scan','retry','cancel'].includes(body.action),'Use Scheduling to manage recurring scans.');
+        if (body.action==='scan') requireValue(host.available,'This host needs a registered Linux agent that supports this Trivy scan mode.');
         return trivy.configure(host.id,body,now);
       }
     }
     if (path === '/api/schedule/overview' && method === 'GET') return inventory.dashboard();
     if (path === '/api/schedule/inventory/rescan' && method === 'POST') {
-      requireValue(typeof body.host==='string' && patchChannels.includes(body.channel), 'Select a host and agent channel.');
-      requireValue(!removing(body.host) && hosts().some(host=>host.id===body.host), 'This host is unavailable.');
-      const changed = query(`UPDATE runner_inventory SET scan_requested=COALESCE(scan_requested,?)
-        WHERE host=? AND channel=? AND EXISTS(SELECT 1 FROM (${registeredRunners}) r
-          WHERE r.host=runner_inventory.host AND r.channel=runner_inventory.channel)`).run(now,body.host,body.channel);
-      requireValue(changed.changes, 'A registered agent with a previous scan is required.');
-      return {queued:true};
+      const hostId=text(body.host,80), host=hosts().find(item=>item.id===hostId);
+      const channels=Array.isArray(body.channels)?[...new Set(body.channels)]:[body.channel];
+      requireValue(host && !removing(hostId), 'This host is unavailable.');
+      requireValue(channels.length>0 && channels.every(channel=>patchChannels.includes(channel)), 'Select one or more valid agent channels.');
+      const allowed=host.os==='Linux'?['linux']:host.os==='Windows'?windows:[];
+      requireValue(channels.every(channel=>allowed.includes(channel)), 'Select channels that match this host operating system.');
+      return transaction(()=>{
+        const registered=new Set(query(registeredRunners).all().filter(row=>row.host===hostId).map(row=>row.channel));
+        requireValue(channels.every(channel=>registered.has(channel)), 'A selected channel has no registered agent.');
+        const requeued=[];
+        for (const channel of channels) {
+          const current=query('SELECT scan_requested,scan_attempt FROM runner_inventory WHERE host=? AND channel=?').get(hostId,channel);
+          if (current?.scan_requested!=null || current?.scan_attempt) requeued.push(channel);
+          queueInventory(hostId,channel,now);
+        }
+        return {queued:true,channels,requeued};
+      });
+    }
+    if (path === '/api/schedule/host-activity' && method === 'GET') {
+      const host=parameters.get('host');
+      if (!hosts().some(item=>item.id===host)) throw new InputError('Host not found.',404);
+      const latest=predicate=>{
+        const row=query(`SELECT r.name,r.action,q.channel,q.state,q.started,q.finished,q.report
+          FROM schedule_result q JOIN schedule_run r ON r.id=q.run_id
+          WHERE q.host=? AND q.started IS NOT NULL AND q.report IS NOT NULL AND ${predicate}
+          ORDER BY q.started DESC,q.finished DESC,r.id DESC LIMIT 1`).get(host);
+        return row ? {...row,report:JSON.parse(row.report)} : null;
+      };
+      return {
+        installation:latest("r.action IN ('linux','windows-update','winget')"),
+        reboot:latest("r.action='reboot'"),
+        events:query('SELECT channel,recorded,kind,message FROM host_agent_event WHERE host=? ORDER BY id DESC LIMIT 50').all(host),
+        scans:inventory.detail(host).snapshots.map(({channel,scanError,scanErrorAt})=>({channel,scanError,scanErrorAt}))
+      };
     }
     if (path === '/api/schedule/inventory' && method === 'GET') {
       const key = parameters.get('host');
@@ -811,7 +1031,10 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
       const summary=inventory.hostSummary(key).filter(s=>s.active);
       const channels=listRunners().filter(r=>r.host===key).map(r=>{
         const scan=summary.find(s=>s.channel===r.channel);
-        return {id:r.channel,offers:scan?.total ?? 0,current:Boolean(scan?.after_patch && scan.update_state==='ok' && now-scan.received<=12*3600000)};
+        const snapshot=entry.snapshots.find(s=>s.channel===r.channel);
+        return {id:r.channel,offers:scan?.total ?? 0,current:completeInventory(scan,now),
+          lastScan:snapshot?.received ?? null,scanRequested:snapshot?.scanRequested ?? null,scanStartedAt:snapshot?.scanStartedAt ?? null,scanOfferedAt:snapshot?.scanOfferedAt ?? null,
+          scanError:snapshot?.scanError ?? null,scanErrorAt:snapshot?.scanErrorAt ?? null,lastContact:r.last_seen};
       });
       return {...entry,channels,rebootRequired:rebootRequiredHosts().includes(key)};
     }
@@ -822,8 +1045,9 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
       const scanners = new Map(trivy.list(hosts(),registrations,excluded,now).map(row=>[row.id,row]));
       return {agentsAutoUpdate:autoUpdate,runners:runners.map(row=>{
         const scan=row.channel==='linux' ? scanners.get(row.host) : null;
-        return {...row,update_available:newerRelease(row.agent_version),
-          ...(scan ? {trivyAvailable:scan.available, trivySeen:scan.lastSeen} : {})};
+        return {...row,update_available:newerRelease(row.agent_version),migration_available:goMigrationAvailable(row),
+          ...(scan ? {trivyStatus:scan?.running?'Scanning':scan?.queued?'Queued':({completed:'Completed',partial:'Partial results',unsupported:'Coverage unverified',failed:'Failed'})[scan?.status] || 'Not scanned',
+          trivyAvailable:scan.available, trivyCapabilityStatus:scan.capabilityStatus, trivySeen:scan.lastSeen} : {})};
       })};
     }
     if (path === '/api/schedule/agent-update' && method === 'POST') {
@@ -835,14 +1059,14 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
         for (const runner of listRunners()) {
           const os=eligibleHosts.get(runner.host);
           const valid=os==='Linux' ? runner.channel==='linux' : os==='Windows' && windows.includes(runner.channel);
-          if (valid && !removals.has(runner.host) && newerRelease(runner.agent_version)) {
+          if (valid && !removals.has(runner.host) && (newerRelease(runner.agent_version)||goMigrationAvailable(runner))) {
             queued+=Number(queue.run(now,runner.host,runner.channel).changes);
           }
         }
         return {queued};
       });
       const row = listRunners().find(item=>item.host===body.host && item.channel===body.channel);
-      requireValue(row && !removing(row.host) && newerRelease(row.agent_version), 'This agent has no reported older runtime available for update.');
+      requireValue(row && !removing(row.host) && (newerRelease(row.agent_version)||goMigrationAvailable(row)), 'This agent has no supported update available.');
       query('UPDATE schedule_runner SET update_requested=? WHERE host=? AND channel=?').run(now,row.host,row.channel);
       return {queued:true};
     }
@@ -857,7 +1081,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
         requireValue(host && !removing(host.id),'Host unavailable.');
         const scans=inventory.hostSummary(host.id);
         const ids=channels.map(channel=>{
-          requireValue(scans.some(s=>s.host===host.id && s.channel===channel && s.active && s.after_patch && s.update_state==='ok' && s.total>0 && now-s.received<=12*3600000),'An update channel changed. Reload the host inventory.');
+          requireValue(scans.some(s=>s.host===host.id && s.channel===channel && s.total>0 && completeInventory(s,now)),'An update channel changed. Reload the host inventory.');
           return addPlan({name:('Install updates · '+host.name+' · '+channel).slice(0,160),action:channel,wall:wallTime(now),repeat:'once',window:60,parallel:1,scope:'selected',targets:[host.id],packages:'',all:true},now,true).id;
         });
         query('INSERT INTO install_request VALUES(?,?,?)').run(body.requestId,fingerprint,JSON.stringify({ids}));
@@ -883,6 +1107,16 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
     if (path === '/api/schedule/release' && method === 'POST') {
       requireValue(body.confirmed === true && ['running','unknown'].includes(body.state),
         'Confirm that no maintenance is running or pending a restart on the host.');
+      if (body.state==='unknown') {
+        const job=query('SELECT channel,finished FROM schedule_result WHERE run_id=? AND host=? AND state=?')
+          .get(text(body.id,80),text(body.host,80),body.state);
+        const scan=job && query(`SELECT received AS inventory_received,update_state AS inventory_state,
+          scan_requested AS inventory_scan_requested,scan_started_at AS inventory_scan_started_at,scan_offered_at AS inventory_scan_offered_at,
+          scan_error_at AS inventory_scan_error_at,json_extract(payload,'$.truncated') AS inventory_truncated
+          FROM runner_inventory WHERE host=? AND channel=?`).get(text(body.host,80),job.channel);
+        requireValue(scan && verificationState({...scan,finished:job.finished},now)==='fresh',
+          'A fresh, complete inventory is required before releasing this host. Queue an inventory scan and review its results.');
+      }
       const changed = query(`UPDATE schedule_result SET state='action',finished=?,
         report=json_set(COALESCE(report,'{}'),'$.operatorNote',?),reservation=NULL,reservation_expires=NULL
         WHERE run_id=? AND host=? AND state=?`)
@@ -910,9 +1144,18 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
       const total = query('SELECT count(*) AS total FROM schedule_result q WHERE '+where).get(key,search).total;
       const page = Math.min(requestedPage,Math.max(0,Math.ceil(total/50)-1));
       const run=query('SELECT name FROM schedule_run WHERE id=?').get(key);
-      const rows = query(`SELECT q.run_id,q.host,q.hostname,q.channel,q.state,q.started,q.finished,q.report,b.run_id AS blocking_id,
+      const rows = query(`SELECT q.run_id,q.host,q.hostname,q.channel,q.state,q.started,q.finished,q.report,
+          (SELECT action FROM schedule_run WHERE id=q.run_id) AS action,
+          i.received AS inventory_received,i.update_state AS inventory_state,i.total AS inventory_total,
+          i.scan_requested AS inventory_scan_requested,
+          i.scan_started_at AS inventory_scan_started_at,i.scan_offered_at AS inventory_scan_offered_at,
+          i.scan_error AS inventory_scan_error,i.scan_error_at AS inventory_scan_error_at,
+          json_extract(i.payload,'$.truncated') AS inventory_truncated,
+          EXISTS(SELECT 1 FROM schedule_runner a WHERE a.host=q.host AND a.channel=q.channel) AS can_rescan,
+          b.run_id AS blocking_id,
           blocked.name AS blocking_name,b.state AS blocking_state
         FROM schedule_result q
+        LEFT JOIN runner_inventory i ON i.host=q.host AND i.channel=q.channel
         LEFT JOIN schedule_result b ON b.host=q.host AND q.state='waiting' AND b.run_id=(
           SELECT active.run_id FROM schedule_result active
           WHERE active.host=q.host AND active.state IN ('running','unknown')
@@ -920,7 +1163,9 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
         )
         LEFT JOIN schedule_run blocked ON blocked.id=b.run_id
         WHERE ${where} ORDER BY q.hostname,q.host LIMIT 50 OFFSET ?`).all(key,search,page*50)
-        .map(row=>({...row,report:row.report?JSON.parse(row.report):null}));
+        .map(row=>({...row,report:row.report?JSON.parse(row.report):null,
+          verification:row.state==='unknown'?verificationState(row,now):undefined,
+          canRescan:row.can_rescan===1}));
       return {total,page,name:run?.name,rows};
     }
     if (path === '/api/schedule/runner' && method === 'POST') {
@@ -951,14 +1196,15 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
       }
       transaction(()=>{
         query('DELETE FROM agent_identity WHERE host=? AND channel=?').run(host.id,body.channel);
-        query(`INSERT INTO schedule_runner (host,channel,token_hash) VALUES (?,?,?)
-          ON CONFLICT(host,channel) DO UPDATE SET token_hash=excluded.token_hash,last_seen=NULL,agent_version=NULL,update_requested=NULL`).run(host.id,body.channel,digest(token));
+        const runtime=body.channel==='linux'?'python':'powershell';
+        query(`INSERT INTO schedule_runner (host,channel,token_hash,agent_runtime) VALUES (?,?,?,?)
+          ON CONFLICT(host,channel) DO UPDATE SET token_hash=excluded.token_hash,last_seen=NULL,agent_version=NULL,update_requested=NULL,agent_runtime=excluded.agent_runtime`).run(host.id,body.channel,digest(token),runtime);
       });
       return {token};
     }
     throw new InputError('Page not found.',404);
   }
-  return { api, tick, downloadHost, nextTrivy:()=>trivy.nextInput(clock()),
+  return { api, tick, downloadHost, runtimeHost, nextTrivy:()=>trivy.nextInput(clock()),
     saveTrivy:(host,id,report)=>transaction(()=>{
       const now=clock();
       const saved=trivy.save(host,{id,report},now);

@@ -40,6 +40,20 @@ jobs:
       - name: Check Linux package manager integration
         run: python3 scripts/linux-package-managers.test.py
 
+      - name: Compile Go Linux agent for supported architectures
+        run: |
+          set -euo pipefail
+          docker run --rm --network bridge \
+            -v "$GITHUB_WORKSPACE/agents/go:/src:ro" -w /src \
+            golang:1.27.4-bookworm \
+            sh -ec 'go test ./...'
+          for arch in amd64 arm64; do
+            docker run --rm --network bridge \
+              -v "$GITHUB_WORKSPACE/agents/go:/src:ro" -w /src \
+              golang:1.27.4-bookworm \
+              sh -ec "CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -o /tmp/patchplan-agent ."
+          done
+
       - name: Check for sensitive files and credentials
         env:
           GITLEAKS_VERSION: 8.30.1
@@ -108,6 +122,9 @@ jobs:
             exit 1
           fi
           docker exec "$runner" /usr/local/bin/trivy --version
+          expected_agent="Patchplan Go agent $(node -p "require('./package.json').version")"
+          [[ "$(docker exec "$runner" /app/agents/go/build/patchplan-agent-linux-amd64 --version)" == "$expected_agent" ]]
+          [[ "$(docker exec "$runner" /app/agents/go/build/patchplan-agent-linux-arm64 --version)" == "$expected_agent" ]]
           docker exec "$runner" sh -c 'test -s "$SSL_CERT_FILE"'
           docker exec "$runner" sh -c 'test -s /app/LICENSE && test -s /app/licenses/trivy/LICENSE && test -s /app/licenses/trivy/NOTICE'
           docker exec -i "$runner" node --input-type=module < scripts/container-smoke.mjs
@@ -164,5 +181,5 @@ jobs:
           username: ${{ vars.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
           repository: ${{ vars.DOCKERHUB_IMAGE }}
-          readme-filepath: README.md
+          readme-filepath: README.dockerhub.md
           enable-url-completion: true

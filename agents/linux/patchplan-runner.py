@@ -6,9 +6,11 @@ import datetime
 import errno
 import fcntl
 import gzip
+import hashlib
 import json
 import os
 import pwd
+import platform
 import ssl
 from pathlib import Path
 import re
@@ -19,7 +21,7 @@ import tempfile
 import time
 from urllib import error, parse, request
 
-AGENT_VERSION = "2.0.81"
+AGENT_VERSION = "2.0.98"
 CONFIG = Path("/etc/patchplan-agent/runner.json")
 TRIVY_MANAGED = CONFIG.with_name("manage-trivy")
 STATE = Path("/var/lib/patchplan-agent")
@@ -104,8 +106,12 @@ def installed_packages(debian):
     return {name: ", ".join(sorted(versions)) for name, versions in packages.items()}
 
 
-def result(state, message, installed="", reboot=False):
-    return dict(state=state, message=message, installed=installed, reboot=reboot)
+def result(state, message, installed="", reboot=False, package_output=""):
+    message = message.encode("utf-8")[:5000].decode("utf-8", errors="ignore")
+    installed = installed.encode("utf-8")[:15000].decode("utf-8", errors="ignore")
+    if len(installed.encode("utf-8")) >= 15000:
+        installed = installed.rstrip() + "\n... (truncated)"
+    return dict(state=state, message=message, installed=installed, reboot=reboot, packageOutput=package_output)
 
 
 def patch(raw, excluded=None):
@@ -135,14 +141,14 @@ def patch(raw, excluded=None):
     if debian:
         rc, message = run(["apt-get", "-o", "APT::Update::Error-Mode=any", "update"])
         if rc:
-            return result("failed", "APT could not refresh the package indexes.\n" + message)
+            return result("failed", "APT could not refresh the package indexes.", package_output=message)
         args = ["apt-get", "-y", "-o", "Dpkg::Options::=--force-confold", "--no-remove"]
         args += ["--only-upgrade", "install", "--", *raw] if raw else ["upgrade"]
     elif binary in ("apk", "zypper"):
         refresh = [manager, "update"] if binary == "apk" else [manager, "--non-interactive", "refresh"]
         rc, message = run(refresh)
         if rc:
-            return result("failed", "Could not refresh the package indexes.\n" + message)
+            return result("failed", "Could not refresh the package indexes.", package_output=message)
         args = [manager, "upgrade"] if binary == "apk" else [manager, "--non-interactive", "--no-refresh", "update"]
         args += ["--", *raw] if raw else []
     else:
@@ -204,10 +210,10 @@ def patch(raw, excluded=None):
         reboot = True
         rc = 0
     if rc:
-        return result("failed", f"The package manager exited with code {rc}.\n{message}", changes, reboot)
+        return result("failed", f"The package manager exited with code {rc}.", changes, reboot, message)
     if changes:
-        return result("installed", "The package database changed after the update.\n" + message, changes, reboot)
-    return result("noop", "No package versions changed.\n" + message, reboot=reboot)
+        return result("installed", "The package database changed after the update.", changes, reboot, message)
+    return result("noop", "No package versions changed.", reboot=reboot, package_output=message)
 
 
 def deliver(config, journal_path, entry):
@@ -260,19 +266,25 @@ def uninstall(config, request_id):
     try:
         # Keep the credentials in memory to acknowledge removal after cleanup.
         if config.get("init") == "openrc":
-            service = Path("/etc/init.d/patchplan-agent")
-            enabled = Path("/etc/runlevels/default/patchplan-agent")
-            if enabled.is_symlink():
-                subprocess.run(["rc-update", "del", "patchplan-agent", "default"], check=True, timeout=30)
-            service.unlink(missing_ok=True)
-            Path("/run/patchplan-agent.pid").unlink(missing_ok=True)
+            for name in ("patchplan-agent-go-rollback", "patchplan-agent-go", "patchplan-agent"):
+                subprocess.run(["rc-service", name, "stop"], check=False, timeout=30)
+                subprocess.run(["rc-update", "del", name, "default"], check=False, timeout=30)
+                Path("/etc/init.d", name).unlink(missing_ok=True)
+            for name in ("patchplan-agent.pid", "patchplan-agent-go.pid", "patchplan-agent-go-rollback.pid"):
+                Path("/run", name).unlink(missing_ok=True)
         else:
-            subprocess.run(["systemctl", "disable", "--now", "patchplan-agent.timer"],
-                           check=True, timeout=30)
-            for unit in ("patchplan-agent.timer", "patchplan-agent.service"):
+            for unit in ("patchplan-agent-go-rollback.timer", "patchplan-agent-go-rollback.service",
+                         "patchplan-agent-go.timer", "patchplan-agent-go.service",
+                         "patchplan-agent.timer", "patchplan-agent.service"):
+                subprocess.run(["systemctl", "disable", "--now", unit], check=False, timeout=30)
                 Path("/etc/systemd/system", unit).unlink(missing_ok=True)
             subprocess.run(["systemctl", "daemon-reload"], check=True, timeout=30)
         app = Path("/usr/local/lib/patchplan-agent")
+        go_dir = Path("/usr/local/lib/patchplan-agent-go")
+        if go_dir.is_symlink():
+            raise OSError("Refusing to remove a symbolic link at the Go agent path.")
+        if go_dir.exists() and (not go_dir.is_dir() or go_dir.stat().st_uid != 0):
+            raise OSError("Refusing to remove an unexpected Go agent path.")
         for file in ("runner.py", "patchplan_inventory.py"):
             (app / file).unlink(missing_ok=True)
         cache = app / "__pycache__"
@@ -288,7 +300,11 @@ def uninstall(config, request_id):
             else:
                 subprocess.run(["userdel", "patchplan-scan"], check=True, timeout=30)
             owned.unlink()
-        for path in [*STATE.glob("rejected-*.json"), STATE / "pending.tmp", STATE / "pending.json", STATE / "lock", TRIVY_MANAGED, CONFIG]:
+        if go_dir.exists():
+            shutil.rmtree(go_dir)
+        for path in [*STATE.glob("rejected-*.json"), STATE / "pending.tmp", STATE / "pending.json",
+                     STATE / "go-migration.pending", STATE / "go-migration.healthy", STATE / "go-migration.healthy.new",
+                     STATE / "lock", TRIVY_MANAGED, CONFIG]:
             path.unlink(missing_ok=True)
         for directory in (cache, app, STATE, CONFIG.parent):
             try:
@@ -350,6 +366,172 @@ def update_runtime(config):
                 (stage / (name + ".previous")).replace(app / name)
             raise
     print("Agent runtime updated to " + version)
+    return True
+
+
+def _migration_request(config, endpoint, payload, binary=False):
+    req = request.Request(config["url"].rstrip("/") + "/api/runner/" + endpoint,
+                          data=json.dumps(payload).encode(), method="POST", headers={
+                              "Content-Type": "application/json",
+                              "Authorization": "Bearer " + config["token"],
+                          })
+    handlers = [NoRedirect, request.ProxyHandler({})]
+    if config.get("clientCert"):
+        context = ssl.create_default_context(cafile=config.get("caFile") or None)
+        context.load_cert_chain(config["clientCert"], config["clientKey"])
+        handlers.append(request.HTTPSHandler(context=context))
+    with request.build_opener(*handlers).open(req, timeout=300 if binary else 30) as reply:
+        raw = reply.read(64 * 1024 * 1024 + 1 if binary else 262145)
+        if binary:
+            if not raw or len(raw) > 64 * 1024 * 1024:
+                raise ValueError("The Go agent download is empty or too large.")
+            return raw, reply.headers.get("X-Patchplan-SHA256", "")
+        if len(raw) > 262144:
+            raise ValueError("The migration response exceeded the size limit.")
+        return json.loads(raw)
+
+
+def migrate_to_go(config, offer):
+    if not config["url"].startswith("https://") or config.get("init") not in {"systemd", "openrc"}:
+        raise ValueError("Go migration requires HTTPS and a supported Linux service manager.")
+    arch = {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(platform.machine().lower())
+    if (offer.get("runtime") != "go" or offer.get("channel") != "linux" or offer.get("architecture") != arch
+            or not isinstance(offer.get("version"), str)
+            or not re.fullmatch(r"[0-9]{1,6}(\.[0-9]{1,6}){2}", offer["version"])
+            or tuple(map(int, offer["version"].split("."))) < tuple(map(int, AGENT_VERSION.split(".")))
+            or not isinstance(offer.get("sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", offer["sha256"])):
+        raise ValueError("The Go migration manifest is invalid for this host.")
+    if (Path(__file__).resolve().parent != Path("/usr/local/lib/patchplan-agent")
+            or any(path.stat().st_uid != 0 or path.stat().st_mode & 0o022
+                   for path in (Path("/usr/local/lib/patchplan-agent"), *Path("/usr/local/lib/patchplan-agent").parents))):
+        raise ValueError("The existing Linux agent path must be protected by root ownership.")
+    if (STATE / "pending.json").exists() or (STATE / "go-migration.pending").exists():
+        raise ValueError("A pending job or migration is already present.")
+
+    binary, header_hash = _migration_request(config, "go-binary", {"architecture": arch}, binary=True)
+    digest = hashlib.sha256(binary).hexdigest()
+    if digest != offer["sha256"] or digest != header_hash:
+        raise ValueError("The downloaded Go agent checksum does not match Patchplan.")
+    _migration_request(config, "go-stage", {"architecture": arch, "version": offer["version"], "sha256": digest})
+
+    go_dir = Path("/usr/local/lib/patchplan-agent-go")
+    if go_dir.is_symlink():
+        raise ValueError("The Go agent directory must not be a symbolic link.")
+    go_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    directory_info = go_dir.stat()
+    if directory_info.st_uid != 0 or directory_info.st_mode & 0o022:
+        raise ValueError("The Go agent directory must be root-owned and protected from group or other writes.")
+    go_dir.chmod((directory_info.st_mode & 0o777) | 0o001)
+    staged = go_dir / "patchplan-agent.migration-new"
+    staged.unlink(missing_ok=True)
+    fd = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o700)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(binary)
+        stream.flush()
+        os.fsync(stream.fileno())
+    staged.chmod(0o755)
+    expected = "Patchplan Go agent " + offer["version"]
+    checked = subprocess.run([str(staged), "--version"], capture_output=True, text=True, timeout=10,
+                             env={"PATH": os.defpath + ":/usr/sbin:/sbin", "LC_ALL": "C"})
+    if checked.returncode or checked.stdout.strip() != expected:
+        staged.unlink(missing_ok=True)
+        raise ValueError("The staged Go agent failed its version check.")
+    inventory_check = subprocess.run([str(staged), "--inventory"], capture_output=True, text=True, timeout=180,
+                                     env={"PATH": os.defpath + ":/usr/sbin:/sbin", "LC_ALL": "C"})
+    try:
+        snapshot = json.loads(inventory_check.stdout)
+    except (ValueError, TypeError) as exc:
+        staged.unlink(missing_ok=True)
+        raise ValueError("The staged Go agent returned invalid inventory data.") from exc
+    if (inventory_check.returncode or snapshot.get("updateState") == "unsupported"
+            or snapshot.get("installedPackages", {}).get("state") == "error"):
+        staged.unlink(missing_ok=True)
+        raise ValueError("The staged Go agent cannot read this host's package inventory.")
+
+    required = {
+        "patchplan-agent-go.service", "patchplan-agent-go.timer", "patchplan-agent-go.openrc",
+        "patchplan-agent-go-rollback.service", "patchplan-agent-go-rollback.timer",
+        "patchplan-agent-go-rollback.openrc", "patchplan-agent-go-rollback.sh",
+        "patchplan-agent-go-rollback-openrc.sh",
+    }
+    encoded = offer.get("serviceFiles")
+    if not isinstance(encoded, dict) or set(encoded) != required:
+        staged.unlink(missing_ok=True)
+        raise ValueError("The Go migration service files are incomplete.")
+    assets = {}
+    for name in required:
+        assets[name] = base64.b64decode(encoded[name], validate=True)
+
+    executable = go_dir / "patchplan-agent"
+    backup = go_dir / "patchplan-agent.previous"
+    executable_backup = None
+    if executable.exists():
+        backup.unlink(missing_ok=True)
+        os.replace(executable, backup)
+        executable_backup = backup
+    os.replace(staged, executable)
+    try:
+        if config["init"] == "systemd":
+            destinations = {
+                "patchplan-agent-go.service": Path("/etc/systemd/system/patchplan-agent-go.service"),
+                "patchplan-agent-go.timer": Path("/etc/systemd/system/patchplan-agent-go.timer"),
+                "patchplan-agent-go-rollback.service": Path("/etc/systemd/system/patchplan-agent-go-rollback.service"),
+                "patchplan-agent-go-rollback.timer": Path("/etc/systemd/system/patchplan-agent-go-rollback.timer"),
+                "patchplan-agent-go-rollback.sh": go_dir / "rollback-check",
+            }
+        else:
+            destinations = {
+                "patchplan-agent-go.openrc": Path("/etc/init.d/patchplan-agent-go"),
+                "patchplan-agent-go-rollback.openrc": Path("/etc/init.d/patchplan-agent-go-rollback"),
+                "patchplan-agent-go-rollback-openrc.sh": go_dir / "rollback-check-openrc",
+            }
+        for name, destination in destinations.items():
+            temp = destination.with_name(destination.name + ".patchplan-new")
+            temp.write_bytes(assets[name])
+            temp.chmod(0o755 if destination.name in {"rollback-check", "rollback-check-openrc"} or destination.parent == Path("/etc/init.d") else 0o644)
+            os.replace(temp, destination)
+
+        pending = STATE / "go-migration.pending"
+        pending.write_text(str(int(time.time())))
+        pending.chmod(0o600)
+        if config["init"] == "systemd":
+            subprocess.run(["systemctl", "daemon-reload"], check=True, timeout=30)
+            subprocess.run(["systemctl", "enable", "--now", "patchplan-agent-go-rollback.timer"], check=True, timeout=30)
+            subprocess.run(["systemctl", "disable", "--now", "patchplan-agent.timer"], check=False, timeout=30)
+            subprocess.run(["systemctl", "enable", "--now", "patchplan-agent-go.timer"], check=True, timeout=30)
+            subprocess.run(["systemctl", "start", "patchplan-agent-go.service"], check=True, timeout=30)
+        else:
+            subprocess.run(["rc-update", "add", "patchplan-agent-go-rollback", "default"], check=True, timeout=30)
+            subprocess.run(["rc-service", "patchplan-agent-go-rollback", "start"], check=True, timeout=30)
+            subprocess.run(["rc-update", "del", "patchplan-agent", "default"], check=False, timeout=30)
+            subprocess.run(["rc-update", "add", "patchplan-agent-go", "default"], check=True, timeout=30)
+            subprocess.run(["rc-service", "patchplan-agent-go", "start"], check=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        if config["init"] == "systemd":
+            subprocess.run(["systemctl", "disable", "--now", "patchplan-agent-go.timer"], check=False)
+            subprocess.run(["systemctl", "disable", "--now", "patchplan-agent-go-rollback.timer"], check=False)
+            for name in ("patchplan-agent-go.service", "patchplan-agent-go.timer",
+                         "patchplan-agent-go-rollback.service", "patchplan-agent-go-rollback.timer"):
+                Path("/etc/systemd/system", name).unlink(missing_ok=True)
+            (go_dir / "rollback-check").unlink(missing_ok=True)
+            subprocess.run(["systemctl", "daemon-reload"], check=False)
+            subprocess.run(["systemctl", "enable", "--now", "patchplan-agent.timer"], check=False)
+        else:
+            subprocess.run(["rc-service", "patchplan-agent-go", "stop"], check=False)
+            subprocess.run(["rc-service", "patchplan-agent-go-rollback", "stop"], check=False)
+            subprocess.run(["rc-update", "del", "patchplan-agent-go", "default"], check=False)
+            subprocess.run(["rc-update", "del", "patchplan-agent-go-rollback", "default"], check=False)
+            for path in ("/etc/init.d/patchplan-agent-go", "/etc/init.d/patchplan-agent-go-rollback",
+                         str(go_dir / "rollback-check-openrc")):
+                Path(path).unlink(missing_ok=True)
+            subprocess.run(["rc-update", "add", "patchplan-agent", "default"], check=False)
+            subprocess.run(["rc-service", "patchplan-agent", "start"], check=False)
+        (STATE / "go-migration.pending").unlink(missing_ok=True)
+        executable.unlink(missing_ok=True)
+        if executable_backup:
+            os.replace(executable_backup, executable)
+        raise
+    print("Go agent migration staged. The legacy agent will be removed after a successful Go check-in.")
     return True
 
 
@@ -501,7 +683,11 @@ def work(config, journal_path):
     if entry:
         job = entry["job"]
     else:
-        poll_data = {"trivyEvidence": True, "packageExceptions": True, "agentVersion": AGENT_VERSION, "wantRepoPackages": bool(shutil.which("apt-get")), "wantInstalledPackages": True, "reserveJob": True, "supportsRemoval": True}
+        machine = {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(platform.machine().lower(), "")
+        poll_data = {"trivyEvidence": True, "packageExceptions": True, "agentVersion": AGENT_VERSION,
+                     "agentRuntime": "python", "agentMigrationBridge": True, "architecture": machine,
+                     "inventoryAttemptProtocol": True, "wantRepoPackages": bool(shutil.which("apt-get")), "wantInstalledPackages": True,
+                     "reserveJob": True, "supportsRemoval": True}
         reply = api(config, "poll", poll_data)
         if reply.get("agentUpdateAvailable"):
             try:
@@ -510,15 +696,35 @@ def work(config, journal_path):
             except (OSError, ValueError, KeyError, TypeError, SyntaxError):
                 print("Agent runtime update failed. Check HTTPS connectivity and installed runtime files.", file=sys.stderr)
         if not reply["job"] and not reply.get("removal") and reply.get("inventoryDue"):
-            reply = api(config, "poll", {**poll_data, "inventory": inventory()})
-            if reply.get("inventoryAccepted") is False:
-                print("Patchplan rejected the inventory report.", file=sys.stderr)
+            attempt = reply.get("inventoryAttempt")
+            report_data = dict(poll_data)
+            if attempt:
+                start = api(config, "poll", {"inventoryStart": attempt})
+                if start.get("inventoryStartAccepted") is not True:
+                    return
+                report_data["inventoryAttempt"] = attempt
+            try:
+                snapshot = inventory()
+            except Exception as scan_error:
+                message = " ".join(str(scan_error).split())[:900] or "The inventory scan failed."
+                print("Inventory scan failed:", message, file=sys.stderr)
+                reply = api(config, "poll", {**report_data, "inventoryFailure": message})
+            else:
+                reply = api(config, "poll", {**report_data, "inventory": snapshot})
+                if reply.get("inventoryAccepted") is False and not reply.get("inventorySuperseded"):
+                    print("Patchplan rejected the inventory report.", file=sys.stderr)
         if reply.get("removal"):
             job_id = reply["removal"].get("id", "")
             if not isinstance(job_id,str) or not re.fullmatch(r"[a-f0-9-]{36}",job_id):
                 raise ValueError("Invalid host removal identifier.")
             uninstall(config, job_id)
             return
+        if reply.get("goMigration"):
+            try:
+                if migrate_to_go(config, reply["goMigration"]):
+                    return
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as migration_error:
+                print("Go agent migration failed; the existing Linux agent remains active:", migration_error, file=sys.stderr)
         job = reply["job"]
         if not job:
             if reply.get("trivyDue") and reply.get("trivyMode") == "central":
@@ -593,6 +799,6 @@ if __name__ == "__main__":
         print("Agent:", unexpected, file=sys.stderr)
         if not openrc:
             sys.exit(1)
-    if openrc and CONFIG.is_file():
+    if openrc and CONFIG.is_file() and not (STATE / "go-migration.pending").exists():
         time.sleep(60)
         os.execv(sys.executable, [sys.executable, __file__, "--openrc"])
