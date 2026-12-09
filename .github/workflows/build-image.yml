@@ -160,12 +160,29 @@ jobs:
           trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
           build_tag="build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          push_with_retry() {
+            local reference="$1" attempt output status
+            for attempt in 1 2 3; do
+              if output="$(docker push "$reference" 2>&1)"; then
+                printf '%s\n' "$output"
+                return 0
+              else
+                status=$?
+                printf '%s\n' "$output" >&2
+              fi
+              if [[ "$attempt" == 3 || "${output,,}" != *"unknown blob"* ]]; then
+                return "$status"
+              fi
+              printf 'Registry returned unknown blob for %s. Retrying in %s seconds.\n' "$reference" "$((attempt * 10))" >&2
+              sleep "$((attempt * 10))"
+            done
+          }
           publish_image() {
             local destination="$1"
             docker tag patchplan:ci "$destination:$build_tag"
             docker tag patchplan:ci "$destination:latest"
-            docker push "$destination:$build_tag"
-            docker push "$destination:latest"
+            push_with_retry "$destination:$build_tag"
+            push_with_retry "$destination:latest"
             printf 'Published `%s:latest` and `%s:%s`.\n' "$destination" "$destination" "$build_tag" >> "$GITHUB_STEP_SUMMARY"
           }
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
