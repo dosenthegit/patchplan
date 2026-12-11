@@ -56,6 +56,8 @@ try {
         throw 'A successful replacement must clean up its own backup and preserve earlier backups.'
     }
     $script:runnerLog = Join-Path $directory 'runner.log'
+    # Runner.ps1 declares this parameter; initialize it when testing extracted functions.
+    $script:GoWorker = ''
     [IO.File]::WriteAllText($script:runnerLog, ('x' * 65536))
     $script:runnerStage = 'api-poll'
     Write-RunnerLog 'started' @{system=$true;tls='Tls13';channel='windows-update'}
