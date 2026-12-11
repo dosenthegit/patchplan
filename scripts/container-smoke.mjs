@@ -50,7 +50,7 @@ assert.equal((await json('/api/demo/reports')).hostCount,24);
 assert.ok((await json('/api/demo/patches')).rows.some(row=>row.channel==='windows-update'));
 const vulnerabilities = await fetchLocal('/vulnerabilities');
 assert.equal(vulnerabilities.status,200);
-assert.match(await vulnerabilities.text(),/central Trivy scans of Linux hosts/);
+assert.match(await vulnerabilities.text(),/Review Linux vulnerability scans from Trivy/);
 assert.match(await (await fetchLocal('/vulnerabilities.js')).text(),/Schedule scan/);
 assert.deepEqual((await json('/api/schedule/vulnerabilities')).hosts,[]);
 assert.equal((await unauthenticated('/api/schedule/vulnerabilities')).status,401);
