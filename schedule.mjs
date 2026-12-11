@@ -1,3 +1,4 @@
+import {packageInventory} from './package-inventory.mjs';
 import { timeZone } from './timezone.mjs';
 import { vulnerabilities } from './vulnerabilities.mjs';
 import { patchManagement, patchChannels, isPatchPackage } from './patch-management.mjs';
@@ -49,7 +50,7 @@ function packageSelection(action, input) {
   return selected;
 }
 
-export function scheduler(db, clock = Date.now, {enterprise = false, agentRelease, autoUpdate = false, runtimeBundle, goRuntimeBundle, centralTrivy = false} = {}) {
+export function scheduler(db, clock = Date.now, {enterprise = false, agentRelease, autoUpdate = false, runtimeBundle, goRuntimeBundle, windowsRuntimeArtifact, centralTrivy = false} = {}) {
   db.exec('PRAGMA foreign_keys=ON;');
   db.exec(readFileSync(new URL('./drizzle/0001_scheduler.sql', import.meta.url), 'utf8'));
   const query = sql => db.prepare(sql);
@@ -171,6 +172,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
   const trivy = vulnerabilities(db,centralTrivy);
   const inventory = inventories(db,hosts,clock,registeredRunners);
   const patches = patchManagement(db,registeredRunners,clock);
+  const packages = packageInventory(db);
   const channelFor = (action, host) => action === 'reboot'
     ? (host.os === 'Linux' ? 'linux' : 'windows-update') : action;
 
@@ -773,11 +775,14 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
     const plans = query(`SELECT p.*,
       EXISTS(SELECT 1 FROM schedule_run r JOIN schedule_result q ON q.run_id=r.id WHERE r.plan_id=p.id AND q.state='waiting') AS waiting,
       EXISTS(SELECT 1 FROM schedule_run r JOIN schedule_result q ON q.run_id=r.id WHERE r.plan_id=p.id AND q.state='running') AS running
-      FROM schedule_plan p WHERE p.deleted=0 ORDER BY p.rowid DESC LIMIT 300`).all().map(row=>({
+      FROM schedule_plan p WHERE p.deleted=0 ORDER BY p.rowid DESC LIMIT 300`).all().map(row=>{
+      const targets=planTargets(row);
+      return {
       ...row,
       status:row.cancelled ? 'cancelled' : row.next_due !== null ? 'active' : row.running ? 'running' : row.waiting ? 'waiting' : 'finished',
-      packages:JSON.parse(row.packages), targetCount:planTargets(row).length, targets:undefined
-    }));
+      packages:JSON.parse(row.packages), targetCount:targets.length, targetNames:targets.map(host=>host.name ?? hostInventory.find(item=>item.id===host.id)?.name), targets:undefined
+      };
+    });
     const runners = listRunners();
     const runs = query(`SELECT r.id,r.plan_id,r.due,r.deadline,r.name,r.action,(SELECT count(*) FROM schedule_pilot p WHERE p.run_id=r.id) AS pilotCount,(SELECT state FROM pilot_gate g WHERE g.run_id=r.id) AS gateState,(SELECT count(*) FROM schedule_result WHERE run_id=r.id) AS total,r.host_delay_minutes AS hostDelayMinutes,
       (SELECT count(*) FROM schedule_result WHERE run_id=r.id AND state='waiting') AS waiting,
@@ -870,9 +875,36 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
         requireValue(expected.sha256===body.sha256,'Go agent artifact does not match the published image.',409);
         return {ok:true};
       }
+      if (path.endsWith('/poll') && body.windowsRuntimeArtifact!==undefined) {
+        requireValue(secure && windows.includes(runner.channel) &&
+          hosts().some(host=>host.id===runner.host && host.os==='Windows') && !removing(runner.host),
+          'The Windows runtime download requires a registered Windows channel over HTTPS.',403);
+        requireValue(typeof windowsRuntimeArtifact==='function' && /^[a-f0-9]{64}$/.test(body.windowsRuntimeArtifact),
+          'Invalid Windows runtime manifest.');
+        return windowsRuntimeArtifact(body.windowsRuntimeArtifact);
+      }
+      if (path.endsWith('/poll') && body.windowsJournalBlocked!==undefined) {
+        requireValue(windows.includes(runner.channel) && ['unreadable','conflict'].includes(body.windowsJournalBlocked),
+          'Invalid Windows journal status.');
+        return transaction(()=>{
+          const message=body.windowsJournalBlocked==='conflict'
+            ? 'The Windows agent found both local job journals and paused maintenance. Preserve both journals for recovery.'
+            : 'The Windows agent could not read its local job journal and paused maintenance. Preserve the journal for recovery.';
+          query('UPDATE schedule_runner SET last_seen=? WHERE host=? AND channel=?').run(now,runner.host,runner.channel);
+          inventory.fail(runner,message,now);
+          return {ok:true};
+        });
+      }
+      if (path.endsWith('/poll') && body.windowsRuntimeProbe===true) {
+        requireValue(secure && windows.includes(runner.channel) &&
+          hosts().some(host=>host.id===runner.host && host.os==='Windows') && !removing(runner.host),
+          'The Windows runtime probe requires a registered Windows channel over HTTPS.',403);
+        return {ok:true};
+      }
       if (path.endsWith('/poll') && body.trivy!==undefined) {
-        requireValue(runner.channel==='linux' && hosts().some(host=>host.id===runner.host && host.os==='Linux'),
-          'Trivy requires a registered Linux agent.');
+        const scannerOS=runner.channel==='linux'?'Linux':centralTrivy && runner.channel==='windows-update'?'Windows':null;
+        requireValue(scannerOS && hosts().some(host=>host.id===runner.host && host.os===scannerOS),
+          centralTrivy ? 'A registered Linux or Windows Update agent is required.' : 'Trivy requires a registered Linux agent.');
         requireValue(!removing(runner.host),'The host is being removed.');
         if (body.trivy?.action==='claim') return transaction(()=>{
           if (maintenanceRunning(runner.host)) return {id:null};
@@ -884,7 +916,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
           }
           return claim;
         });
-        if (centralTrivy && body.trivy?.action==='evidence') return transaction(()=>trivy.acceptEvidence(runner.host,body.trivy,now));
+        if (centralTrivy && body.trivy?.action==='evidence') return transaction(()=>trivy.acceptEvidence(runner.host,body.trivy,now,scannerOS==='Windows'));
         if (!centralTrivy && body.trivy?.action==='report') return transaction(()=>trivy.save(runner.host,body.trivy,now));
         throw new InputError('Invalid Trivy scan operation.');
       }
@@ -903,8 +935,11 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
         if (body.checkAgentUpdate===true) {
           const host = hosts().find(item=>item.id===runner.host);
           const validChannel = host && (host.os==='Linux' ? runner.channel==='linux' : host.os==='Windows' && windows.includes(runner.channel));
+          // Recovery is explicit and can never replace an agent during a running job.
+          const recovery = body.journalRecovery===true && runner.update_requested!=null &&
+            !query("SELECT 1 FROM schedule_result WHERE host=? AND state='running' LIMIT 1").get(runner.host);
           const offered = secure && validChannel && outdated && (autoUpdate || runner.update_requested!=null) &&
-            !removing(runner.host) && !blocking(runner.host);
+            !removing(runner.host) && (!blocking(runner.host) || recovery);
           if (!offered) return {update:null};
           if (runner.agent_runtime==='go') {
             const architecture=body.architecture;
@@ -926,7 +961,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
         !removing(runner.host) && !blocking(runner.host);
       if (migrationAllowed) reply.goMigration=goRuntimeBundle(body.architecture,agentRelease);
       const scanCapability = centralTrivy ? body.trivyEvidence : body.trivyAvailable;
-      if (runner.channel==='linux' && typeof scanCapability==='boolean' && !reply.removal && !body.claim) {
+      if ((runner.channel==='linux' || centralTrivy && runner.channel==='windows-update') && typeof scanCapability==='boolean' && !reply.removal && !body.claim) {
         trivy.contact(runner.host,scanCapability,now);
         if (!reply.job && !reply.inventoryDue && !maintenanceRunning(runner.host) && (trivy.ready(runner.host,now) || centralTrivy && scanCapability && nextJob(runner.host,'trivy',now))) {
           reply.trivyDue=true;
@@ -945,6 +980,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
     if (path === '/api/schedule/host-removal' && method === 'GET') return {removals:removalList()};
     if (path === '/api/schedule/reboot-required' && method === 'GET') return {hostIds:rebootRequiredHosts()};
     if (path === '/api/schedule/rollout' && method === 'GET') return rolloutStatuses(now);
+    if (path === '/api/schedule/package-inventory' && method==='GET') return packages(parameters);
     if (path === '/api/schedule/patches' && method === 'GET') return patches.list(parameters);
     if (path === '/api/schedule/patches/hosts' && method === 'GET') return {hosts:patches.targets(parameters)};
     if (path === '/api/schedule/exceptions') {
@@ -961,12 +997,20 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
     }
     if (path === '/api/schedule/patches' && method === 'POST') return planPatch(body,now);
     if (path === '/api/schedule/vulnerabilities') {
-      const runners = new Map(listRunners().filter(runner=>runner.channel==='linux').map(runner=>[runner.host,runner.last_seen]));
+      const runners = new Map(listRunners().filter(runner=>runner.channel==='linux' || runner.channel==='windows-update').map(runner=>[runner.host,runner.last_seen]));
       const excluded = new Set(query('SELECT host FROM host_removal').all().map(row=>row.host));
       const all = trivy.list(hosts(),runners,excluded,now);
       if (method==='GET') {
         const id=parameters.get('host');
-        if (id && !all.some(host=>host.id===id)) throw new InputError('Linux host not found.',404);
+        if (id && !all.some(host=>host.id===id)) throw new InputError('Host not found.',404);
+        if (parameters.has('application')) {
+          const report=id && trivy.detail(id);
+          const index=parameters.get('application');
+          const app=report?.platform==='windows' && /^\d+$/.test(index) && report.applications[Number(index)];
+          if (!app || String(report.inventoryReceived)!==parameters.get('inventory')) throw new InputError('Inventory changed. Refresh and select the application again.',409);
+          return {hosts:trivy.applicationHosts(all,app)};
+        }
+        if (id && parameters.get('full')==='1') return {report:trivy.detail(id,true)};
         const next=new Map();
         for (const plan of query("SELECT * FROM schedule_plan WHERE action='trivy' AND deleted=0 AND cancelled=0 AND next_due IS NOT NULL ORDER BY next_due").all()) {
           for (const target of planTargets(plan)) if (!next.has(target.id)) next.set(target.id,plan);
@@ -980,9 +1024,9 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
       }
       if (method==='POST') {
         const host=all.find(item=>item.id===body.host);
-        requireValue(host,'Linux host not found.',404);
+        requireValue(host,'Host not found.',404);
         requireValue(['scan','retry','cancel'].includes(body.action),'Use Scheduling to manage recurring scans.');
-        if (body.action==='scan') requireValue(host.available,'This host needs a registered Linux agent that supports this Trivy scan mode.');
+        if (body.action==='scan') requireValue(host.available,'This host needs a registered agent that supports central scanning.');
         return trivy.configure(host.id,body,now);
       }
     }
@@ -1043,7 +1087,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
       const registrations = new Map(runners.filter(runner=>runner.channel==='linux').map(runner=>[runner.host,runner.last_seen]));
       const excluded = new Set(query('SELECT host FROM host_removal').all().map(row=>row.host));
       const scanners = new Map(trivy.list(hosts(),registrations,excluded,now).map(row=>[row.id,row]));
-      return {agentsAutoUpdate:autoUpdate,runners:runners.map(row=>{
+      return {agentsAutoUpdate:autoUpdate,agentRelease,runners:runners.map(row=>{
         const scan=row.channel==='linux' ? scanners.get(row.host) : null;
         return {...row,update_available:newerRelease(row.agent_version),migration_available:goMigrationAvailable(row),
           ...(scan ? {trivyStatus:scan?.running?'Scanning':scan?.queued?'Queued':({completed:'Completed',partial:'Partial results',unsupported:'Coverage unverified',failed:'Failed'})[scan?.status] || 'Not scanned',
@@ -1103,6 +1147,16 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
     }
     if (path === '/api/schedule/edit' && method === 'POST') return editPlan(body,now);
     if (path === '/api/schedule/cancel' && method === 'POST') return endPlan(body,now,false);
+    if (path === '/api/schedule/clear-completed' && method === 'POST') {
+      const result=query(`UPDATE schedule_plan AS p SET deleted=1,revision=revision+1
+        WHERE p.deleted=0 AND p.cancelled=0 AND p.repeat='once' AND p.next_due IS NULL
+          AND EXISTS (SELECT 1 FROM schedule_run r WHERE r.plan_id=p.id)
+          AND NOT EXISTS (SELECT 1 FROM schedule_run r JOIN schedule_result q ON q.run_id=r.id
+            WHERE r.plan_id=p.id AND q.state IN ('waiting','running','unknown'))
+          AND NOT EXISTS (SELECT 1 FROM schedule_run r JOIN pilot_gate g ON g.run_id=r.id
+            WHERE r.plan_id=p.id AND g.state IN ('pending','paused'))`).run();
+      return {removed:result.changes};
+    }
     if (path === '/api/schedule/delete' && method === 'POST') return endPlan(body,now,true);
     if (path === '/api/schedule/release' && method === 'POST') {
       requireValue(body.confirmed === true && ['running','unknown'].includes(body.state),
@@ -1204,7 +1258,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
     }
     throw new InputError('Page not found.',404);
   }
-  return { api, tick, downloadHost, runtimeHost, nextTrivy:()=>trivy.nextInput(clock()),
+  return { api, tick, downloadHost, runtimeHost, nextTrivy:platform=>trivy.nextInput(clock(),platform),
     saveTrivy:(host,id,report)=>transaction(()=>{
       const now=clock();
       const saved=trivy.save(host,{id,report},now);

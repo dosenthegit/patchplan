@@ -41,7 +41,7 @@ export async function makeReportPdf(definition, inventory, packages, failures, d
   }
   function newPage() {
     page = doc.addPage([595,842]);
-    page.drawText(definition.demo?'PATCHPLAN  /  DEMO REPORT':vulnerability?'PATCHPLAN  /  VULNERABILITY REPORT':winget?'PATCHPLAN  /  WINGET REPORT':'PATCHPLAN  /  PATCH COMPLIANCE REPORT',{x:margin,y:803,font:bold,size:10,color:teal});
+    page.drawText(definition.demo?'PATCHPLAN  /  DEMO REPORT':definition.kind==='package-inventory'?'PATCHPLAN  /  PACKAGE INVENTORY':vulnerability?'PATCHPLAN  /  VULNERABILITY REPORT':winget?'PATCHPLAN  /  WINGET REPORT':'PATCHPLAN  /  PATCH COMPLIANCE REPORT',{x:margin,y:803,font:bold,size:10,color:teal});
     page.drawLine({start:{x:margin,y:790},end:{x:margin+width,y:790},color:teal,thickness:1});
     y = 766;
   }
@@ -83,8 +83,14 @@ export async function makeReportPdf(definition, inventory, packages, failures, d
   line(definition.name,{font:bold,size:23});
   if (definition.demo) line('Sample data only. This report contains fictional hosts and patch results.',{font:bold,color:teal});
   line('Generated '+stamp(inventory.serverTime)+' ('+timeZone+')',{color:slate});
-  line(Object.entries(definition.scope).filter(([,v])=>v).map(([k,v])=>scopeLabel[k]+': '+v).join('  |  ') || 'Scope: All hosts');
-  if (vulnerability) {
+  line(Object.entries(definition.scope).filter(([k,v])=>scopeLabel[k] && v).map(([k,v])=>scopeLabel[k]+': '+v).join('  |  ') || (definition.scope.hosts?.length?'Scope: Selected hosts':'Scope: All hosts'));
+  if (definition.scope.hosts?.length) {
+    line('Selected hosts in scope: '+inventory.details.length+' of '+definition.scope.hosts.length,{color:slate});
+  }
+  if (definition.kind==='package-inventory') {
+    table('Reported package inventory',[['Host',86],['Package / update',158],['Installed / KB',87],['Candidate / latest',87],['Reported',89]],
+      packages.rows.map(row=>[row.hostname,row.name,row.installed,row.latest,stamp(row.received)]),packages.total);
+  } else if (vulnerability) {
     const {hosts,scans,findings}=vulnerability;
     const byHost=new Map(scans.map(scan=>[scan.host,scan]));
     const names=new Map(hosts.map(host=>[host.id,host.name]));

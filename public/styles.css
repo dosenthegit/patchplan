@@ -318,3 +318,37 @@ dialog footer .host-delete-control { margin-inline-end:auto; }
   border-top: 1px solid currentColor;
   padding-top: .75rem;
 }
+
+.report-host-picker {
+  margin: 0;
+  padding: 10px 12px 12px;
+  min-inline-size: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  gap: 8px;
+}
+.report-host-picker legend { padding: 0 5px; }
+#report-host-count { margin: 0; color: var(--muted); font-weight: 400; }
+.report-host-list {
+  max-height: 12rem;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}
+.report-host-list:empty { display: none; }
+.report-host-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  font-weight: 400;
+  cursor: pointer;
+}
+.report-host-row + .report-host-row { border-top: 1px solid var(--line); }
+.report-host-picker .report-host-row input[type=checkbox] {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+}
+.report-host-row span { min-width: 0; overflow-wrap: anywhere; }

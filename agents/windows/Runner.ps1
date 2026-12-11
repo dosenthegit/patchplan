@@ -1,9 +1,13 @@
-param([Parameter(Mandatory)][string]$Config, [switch]$InventoryOnly)
+param([Parameter(Mandatory)][string]$Config, [switch]$InventoryOnly,
+    [ValidateSet('claim','report','execute','boot','reboot')][string]$GoWorker, [switch]$UpgradeProbe, [switch]$InventoryJson)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
-$agentVersion = '2.0.98'
+$agentVersion = '2.0.130'
 $script:runnerLog = $null
 $script:runnerStage = 'startup'
+$script:inventoryHash = ''
+$script:goReady = $false
+# PATCHPLAN_WINDOWS_INVENTORY
 
 function Write-RunnerLog([string]$Event, [System.Collections.IDictionary]$Details = @{}) {
     if (-not $script:runnerLog) { return }
@@ -23,6 +27,7 @@ function Write-RunnerFailure([System.Management.Automation.ErrorRecord]$Failure)
     try {
         $exception = $Failure.Exception
         $details = [ordered]@{line=$Failure.InvocationInfo.ScriptLineNumber;type=$exception.GetType().FullName;code=$exception.HResult}
+        if ($GoWorker) { $details['workerOperation'] = $GoWorker }
         while ($exception) {
             if ($exception.Data.Contains('patchplanCurlExit')) { $details['curlExit'] = $exception.Data['patchplanCurlExit'] }
             if ($exception.Data.Contains('patchplanHttpStatus')) { $details['httpStatus'] = $exception.Data['patchplanHttpStatus'] }
@@ -44,18 +49,19 @@ function New-Result([string]$State, [string]$Message, [string]$Installed='', [bo
 function Invoke-JobApi([string]$Operation, [hashtable]$Payload) {
     $script:runnerStage = 'api-' + $Operation
     $certificate = if ($settings.PSObject.Properties['certPath']) { $settings.certPath } else { '' }
-    $result = Invoke-PatchplanRequest -Server $uri -Operation $Operation -Payload $Payload `
-        -Token $settings.token -TlsPolicy $tls -CertPath $certificate -AllowHttp:($allowHttp -or $uri.IsLoopback)
+    $request = @{Server=$uri;Operation=$Operation;Payload=$Payload;Token=$settings.token
+        TlsPolicy=$tls;CertPath=$certificate;AllowHttp=($allowHttp -or $uri.IsLoopback)}
+    $result = Invoke-PatchplanRequest @request -UseDotNet:($GoWorker -in 'claim','report')
     Write-RunnerLog 'api-success'
     return $result
 }
 
-function Update-AgentRuntime {
+function Update-AgentRuntime([switch]$JournalRecovery) {
     if ($uri.Scheme -ne 'https' -or (Get-ExecutionPolicy) -notin 'RemoteSigned','Unrestricted','Bypass') { return $false }
     if ($PSCommandPath -ne (Join-Path $directory 'Runner.ps1') -or
         (Get-Item -LiteralPath $directory).Attributes -band [IO.FileAttributes]::ReparsePoint -or
         (Get-AuthenticodeSignature -LiteralPath $PSCommandPath).Status -ne 'NotSigned') { return $false }
-    $reply = Invoke-JobApi 'poll' @{agentVersion=$agentVersion;checkAgentUpdate=$true}
+    $reply = Invoke-JobApi 'poll' @{agentVersion=$agentVersion;checkAgentUpdate=$true;journalRecovery=[bool]$JournalRecovery}
     if (-not $reply.update) { return $false }
     $release = $reply.update
     if ($release.channel -ne $settings.channel -or [string]$release.version -notmatch '^\d{1,6}\.\d{1,6}\.\d{1,6}$' -or
@@ -66,13 +72,18 @@ function Update-AgentRuntime {
     $errors = $null
     $null = [System.Management.Automation.Language.Parser]::ParseInput($source,[ref]$tokens,[ref]$errors)
     if ($errors.Count) { throw 'Agent runtime has invalid PowerShell syntax.' }
-    $stage = $PSCommandPath + '.new'
+    $stage = Join-Path $directory ('Runner-candidate-' + [Guid]::NewGuid().ToString('N') + '.ps1')
+    $previous = $PSCommandPath + '.rollback'
     try {
         [IO.File]::WriteAllBytes($stage,$bytes)
-        [IO.File]::Replace($stage,$PSCommandPath,($PSCommandPath + '.previous'))
+        $probe = Invoke-RunnerProbe $stage
+        if ($probe -ne ('ready:' + $release.version)) {
+            throw 'The downloaded agent failed its readiness check. The installed agent is still active.'
+        }
+        if ([IO.File]::Exists($previous)) { [IO.File]::Delete($previous) }
+        [IO.File]::Replace($stage,$PSCommandPath,$previous)
     } finally {
         if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
-        if ([IO.File]::Exists($PSCommandPath + '.previous')) { [IO.File]::Delete($PSCommandPath + '.previous') }
     }
     Write-RunnerLog 'runtime-updated' @{version=$release.version}
     return $true
@@ -118,13 +129,13 @@ function Remove-LocalAgent([string]$RequestId) {
         $phase = 'remove agent files'
         $lock.Dispose()
         $names = 'Launch-Agent.js','Launch-Agent.js.new','Runner.ps1','Inventory.ps1','Transport.ps1','Transport.ps1.new','runner.log','runner.log.1','runner.lock','pending.json','pending.json.tmp',
-            'Runner.ps1.new','Runner.ps1.previous','Inventory.ps1.new','runner.json.new'
+            'Runner.ps1.new','Runner.ps1.previous','Runner.ps1.rollback','Inventory.ps1.new','runner.json.new','patchplan-windows-inventory.exe','patchplan-windows-inventory.exe.new','pending-go.json','go-job.lock'
         foreach ($name in $names) {
             $path = Join-Path $expected $name
             if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
         }
         Get-ChildItem -LiteralPath $expected -File | Where-Object {
-            $_.Name -match '^(pending\.json\.[a-f0-9]{32}\.bak|rejected-[a-f0-9-]{36}\.json)$'
+            $_.Name -match '^(Runner-candidate-[a-f0-9]{32}\.ps1|Runner-probe-[a-f0-9]{32}\.exe(\.new)?|Runner\.ps1\.[a-f0-9]{32}\.failed|patchplan-windows-inventory\.exe\.[a-f0-9]{32}\.bak|pending\.json\.[a-f0-9]{32}\.bak|rejected-[a-f0-9-]{36}\.json)$'
         } | Remove-Item -Force
         # Keep the credential on disk until the other owned files have been removed.
         Remove-Item -LiteralPath $Config -Force
@@ -296,6 +307,199 @@ function Invoke-HiddenProcess([string]$Path, [string[]]$Arguments, [int]$Timeout
     } finally { $process.Dispose() }
 }
 
+function Get-GoExecutable {
+    $name = if ($UpgradeProbe) { 'Runner-probe-' + [Guid]::NewGuid().ToString('N') + '.exe' }
+        else { 'patchplan-windows-inventory.exe' }
+    $binary = Join-Path $directory $name
+    $stage = $binary + '.new'
+    foreach ($path in @($directory,$binary,$stage)) {
+        if ((Test-Path -LiteralPath $path) -and
+            ((Get-Item -LiteralPath $path).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Windows agent files cannot be reparse points.'
+        }
+    }
+    try {
+        $script:goRuntimeStep = 'check-installed-binary'
+        if (-not (Test-Path -LiteralPath $binary) -or
+                (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash -ne $script:inventoryHash) {
+            $script:goRuntimeStep = 'download-runtime'
+            if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
+            $artifact = Invoke-JobApi 'poll' @{windowsRuntimeArtifact=$script:inventoryHash}
+            if ($artifact.sha256 -cne $script:inventoryHash) { throw 'Windows runtime manifest mismatch.' }
+            $script:goRuntimeStep = 'decompress-runtime'
+            $compressed = [IO.MemoryStream]::new([Convert]::FromBase64String($artifact.gzip))
+            try {
+                $gzip = [IO.Compression.GZipStream]::new($compressed,[IO.Compression.CompressionMode]::Decompress)
+                try {
+                    $file = [IO.File]::Open($stage,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write)
+                    try { $gzip.CopyTo($file) } finally { $file.Dispose() }
+                } finally { $gzip.Dispose() }
+            } finally { $compressed.Dispose() }
+            if ((Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash -ne $script:inventoryHash) {
+                throw 'Invalid Windows inventory executable.'
+            }
+            $script:goRuntimeStep = 'install-runtime'
+            if ([IO.File]::Exists($binary)) {
+                $backup = $binary + '.' + [Guid]::NewGuid().ToString('N') + '.bak'
+                try { [IO.File]::Replace($stage,$binary,$backup) }
+                catch {
+                    if (-not [IO.File]::Exists($binary) -and [IO.File]::Exists($backup)) {
+                        [IO.File]::Move($backup,$binary)
+                    }
+                    throw
+                } finally {
+                    if ([IO.File]::Exists($backup) -and [IO.File]::Exists($binary)) { [IO.File]::Delete($backup) }
+                }
+            }
+            else { [IO.File]::Move($stage,$binary) }
+        }
+        $script:goRuntimeStep = 'return-runtime-path'
+        return $binary
+    } finally {
+        if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
+    }
+}
+
+function Invoke-RunnerProbe([string]$Path) {
+    $hostPath = (Get-Process -Id $PID).Path
+    $probe = Invoke-HiddenProcess $hostPath @('-NoLogo','-NoProfile','-NonInteractive','-File',$Path,'-Config',$Config,'-UpgradeProbe') 240000
+    if ($probe.code -ne 0) { throw 'The Windows agent readiness check failed.' }
+    $probe.out.Trim()
+}
+
+function Test-GoRuntime {
+    if (-not $script:inventoryHash -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { return $false }
+    $script:goRuntimeStep = 'resolve-runtime'
+    $binary = Get-GoExecutable
+    try {
+        $script:goRuntimeStep = 'launch-runtime-check'
+        $probe = Invoke-HiddenProcess $binary @('--check-runtime') 15000
+        $script:goRuntimeStep = 'validate-runtime-check'
+        if ($probe.code -ne 0 -or $probe.out.Trim() -ne 'patchplan-windows-go:1') {
+            throw 'The Go executable failed its runtime check.'
+        }
+        return $true
+    } finally {
+        if ($UpgradeProbe -and [IO.File]::Exists($binary)) { [IO.File]::Delete($binary) }
+    }
+}
+
+function Initialize-GoRuntime([string]$RunnerPath) {
+    $rollback = $RunnerPath + '.rollback'
+    $script:goRuntimeStep = 'runtime-initialization'
+    try {
+        $script:goReady = Test-GoRuntime
+    } catch {
+        $failure = $_.Exception.GetBaseException()
+        $reason = [string]$failure.Message
+        if ($reason.Length -gt 300) { $reason = $reason.Substring(0,300) }
+        Write-RunnerLog 'go-runtime-failed' @{version=$agentVersion;step=$script:goRuntimeStep;type=$failure.GetType().FullName;code=$failure.HResult;reason=$reason}
+        if ([IO.File]::Exists($rollback)) {
+            try {
+                if ([IO.File]::Exists($RunnerPath)) {
+                    $failedRunner = $RunnerPath + '.' + [Guid]::NewGuid().ToString('N') + '.failed'
+                    [IO.File]::Replace($rollback,$RunnerPath,$failedRunner)
+                    try { [IO.File]::Delete($failedRunner) } catch { }
+                }
+                else { [IO.File]::Move($rollback,$RunnerPath) }
+                Write-RunnerLog 'runtime-rolled-back' @{failedVersion=$agentVersion}
+                return $false
+            } catch {
+                $rollbackFailure = $_.Exception.GetBaseException()
+                $rollbackReason = [string]$rollbackFailure.Message
+                if ($rollbackReason.Length -gt 300) { $rollbackReason = $rollbackReason.Substring(0,300) }
+                Write-RunnerLog 'runtime-rollback-deferred' @{type=$rollbackFailure.GetType().FullName;code=$rollbackFailure.HResult;reason=$rollbackReason}
+            }
+        }
+        # A running PowerShell script may prevent Windows from replacing its own
+        # file. Keep the backup and continue through the built-in PowerShell path.
+        $script:goReady = $false
+    }
+    return $true
+}
+
+function Invoke-CentralWindowsScan {
+    $claim = Invoke-JobApi 'poll' @{trivy=@{action='claim'}}
+    if (-not $claim.id) { return }
+    try {
+        $scan = Invoke-HiddenProcess (Get-GoExecutable) @('--evidence') 90000
+        if ($scan.code -ne 0 -or -not $scan.out.Trim() -or [Text.Encoding]::UTF8.GetByteCount($scan.out) -gt 750000) { throw 'Windows registry inventory failed or exceeded the request limit.' }
+        $evidence = ConvertFrom-Json -InputObject $scan.out
+    } catch {
+        Write-RunnerFailure $_
+        $evidence = @{platform='windows';failed=$true}
+    }
+    $null = Invoke-JobApi 'poll' @{trivy=@{action='evidence';id=$claim.id;evidence=$evidence}}
+}
+
+function Invoke-GoJob($Offer) {
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = Get-GoExecutable
+    # Win32 filenames cannot contain quotes. These are resolved file paths.
+    $start.Arguments = '--run-job "{0}" "{1}" "{2}" "{3}"' -f (Get-Process -Id $PID).Path,$PSCommandPath,$Config,$settings.channel
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardError = $true
+    $start.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $stderr = $process.StandardError.ReadToEndAsync()
+        $json = if ($null -eq $Offer) { 'null' } else { ConvertTo-Json -InputObject $Offer -Depth 10 -Compress }
+        $bytes = [Text.Encoding]::UTF8.GetBytes($json)
+        $process.StandardInput.BaseStream.Write($bytes,0,$bytes.Length)
+        $process.StandardInput.Close()
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) {
+            $diagnostic = $stderr.GetAwaiter().GetResult().Trim()
+            if ($diagnostic -match 'Windows adapter operation (claim|report|execute|boot|reboot) (failed|timed out|returned invalid JSON)(: exit status -?[0-9]+)?') {
+                Write-RunnerLog 'go-job-process-failed' @{exitCode=$process.ExitCode;detail=$Matches[0]}
+            } else {
+                Write-RunnerLog 'go-job-process-failed' @{exitCode=$process.ExitCode}
+            }
+            throw 'The Windows Go job process failed. Its job journal has been retained.'
+        }
+    } finally { $process.Dispose() }
+}
+
+function Invoke-GoWorker([string]$Operation) {
+    [Console]::InputEncoding = [Text.Encoding]::UTF8
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    $ProgressPreference = 'SilentlyContinue'
+    $WarningPreference = 'SilentlyContinue'
+    $requestJson = [Console]::In.ReadToEnd()
+    $request = if ($requestJson -ne 'null') { ConvertFrom-Json -InputObject $requestJson }
+    switch ($Operation) {
+        'claim' { Invoke-JobApi 'poll' @{claim=@{id=$request.id;reservation=$request.reservation}} }
+        'report' {
+            $payload = @{}
+            foreach ($property in $request.PSObject.Properties) { $payload[$property.Name] = $property.Value }
+            Invoke-JobApi 'report' $payload
+        }
+        'boot' { Get-BootTime }
+        'reboot' {
+            if ($settings.channel -ne 'windows-update') { throw 'This channel cannot request a restart.' }
+            & (Join-Path $env:SystemRoot 'System32\shutdown.exe') /r /t 0 | Out-Null
+            $LASTEXITCODE -eq 0
+        }
+        'execute' {
+            if ($request.action -ne $settings.channel) { throw 'Job action does not match the agent channel.' }
+            if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge [long]$request.deadline) {
+                return New-Result 'action' 'The start window expired before the job could start.'
+            }
+            $packages = [string[]]@($request.packages | Where-Object { $_ })
+            $excluded = [string[]]@($request.excluded | Where-Object { $_ })
+            if ($settings.channel -eq 'windows-update') {
+                Invoke-WindowsUpdates -Packages $packages -Excluded $excluded
+            } elseif ($settings.PSObject.Properties['wingetSystem'] -and $settings.wingetSystem) {
+                Update-SystemWinGetPackages -Packages $packages -Excluded $excluded
+            } else {
+                Update-WinGetPackages -Packages $packages -Excluded $excluded
+            }
+        }
+    }
+}
+
 function Invoke-WinGet([string[]]$Arguments, [switch]$FullOutput) {
     $timeout = if ($FullOutput -or $Arguments[0] -eq 'export') { 35000 } else { -1 }
     $result = Invoke-HiddenProcess $winget.Source $Arguments $timeout
@@ -422,7 +626,7 @@ function Update-SystemWinGetPackages([string[]]$Packages, [string[]]$Excluded = 
 
 $Config = [IO.Path]::GetFullPath($Config)
 $directory = Split-Path -Parent $Config
-if (-not $InventoryOnly) { $script:runnerLog = Join-Path $directory 'runner.log' }
+if (-not $InventoryOnly -and -not $UpgradeProbe) { $script:runnerLog = Join-Path $directory 'runner.log' }
 try {
     $settings = Get-Content -LiteralPath $Config -Raw -Encoding UTF8 | ConvertFrom-Json
     $tls = if ($settings.PSObject.Properties['tlsPolicy']) { [string]$settings.tlsPolicy } else { 'SystemDefault' }
@@ -436,9 +640,37 @@ try {
     if ($settings.channel -notin 'windows-update','winget') { throw 'Invalid agent channel.' }
     . (Join-Path $PSScriptRoot 'Transport.ps1')
     $journal = Join-Path $directory 'pending.json'
+    if ($UpgradeProbe) {
+        $null = Test-GoRuntime
+        $probe = Invoke-HiddenProcess (Get-Process -Id $PID).Path @('-NoLogo','-NoProfile','-NonInteractive',
+            '-File',$PSCommandPath,'-Config',$Config,'-InventoryOnly','-InventoryJson') 120000
+        # The candidate must start its inventory subprocess and return a structured snapshot.
+        if ($probe.code -ne 0 -or -not $probe.out.Trim()) { throw 'Candidate inventory process failed.' }
+        $snapshot = ConvertFrom-Json -InputObject $probe.out
+        if (-not $snapshot -or -not $snapshot.PSObject.Properties['updateState'] -or $snapshot.updateState -cne 'ok') {
+            throw 'Candidate inventory did not complete successfully.'
+        }
+        $ready = Invoke-JobApi 'poll' @{windowsRuntimeProbe=$true}
+        if (-not $ready.PSObject.Properties['ok'] -or $ready.ok -ne $true) {
+            throw 'The server did not confirm the Windows runtime probe.'
+        }
+        Write-Output ('ready:' + $agentVersion)
+        return
+    }
+    if ($GoWorker) {
+        $result = Invoke-GoWorker $GoWorker
+        ConvertTo-Json -InputObject $result -Depth 10 -Compress
+        return
+    }
     if ($InventoryOnly) {
         . (Join-Path $PSScriptRoot 'Inventory.ps1')
-        Get-PatchplanInventory
+        if ($InventoryJson) {
+            [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+            $snapshot = Get-PatchplanInventory
+            ConvertTo-Json -InputObject $snapshot -Depth 15 -Compress
+        } else {
+            Get-PatchplanInventory
+        }
         return
     }
 } catch {
@@ -459,8 +691,39 @@ try {
     $transport = if (Get-PatchplanCurl) { 'curl' } else { 'dotnet' }
     Write-RunnerLog 'started' @{transport=$transport;system=[Security.Principal.WindowsIdentity]::GetCurrent().IsSystem;tls=$tls;channel=$settings.channel}
     $raw = $null
+    $journalIssue = ''
+    $goJournal = Join-Path $directory 'pending-go.json'
     if (Test-Path -LiteralPath $journal) {
-        $raw = Get-Content -LiteralPath $journal -Encoding UTF8 -Raw | ConvertFrom-Json
+        try {
+            $raw = Get-Content -LiteralPath $journal -Encoding UTF8 -Raw | ConvertFrom-Json
+            if (-not $raw -or $raw.phase -cnotin 'claiming','executing','reboot','result' -or
+                [string]$raw.id -cnotmatch '^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$') {
+                throw 'Invalid Windows job journal.'
+            }
+            if (($raw.phase -eq 'claiming' -and -not $raw.job) -or
+                ($raw.phase -eq 'result' -and -not $raw.result) -or
+                ($raw.phase -eq 'reboot' -and (-not $raw.boot -or [long]$raw.started -le 0))) {
+                throw 'Incomplete Windows job journal.'
+            }
+        } catch {
+            $journalIssue = 'unreadable'
+            Write-RunnerFailure $_
+        }
+        if (Test-Path -LiteralPath $goJournal) { $journalIssue = 'conflict' }
+    }
+    if ($journalIssue) {
+        Write-RunnerLog 'job-journal-blocked' @{reason=$journalIssue}
+        $null = Invoke-JobApi 'poll' @{agentVersion=$agentVersion;windowsJournalBlocked=$journalIssue}
+        return
+    }
+    if (Test-Path -LiteralPath $goJournal) {
+        try { Invoke-GoJob $null }
+        catch {
+            Write-RunnerFailure $_
+            if (Update-AgentRuntime -JournalRecovery) { return }
+            throw
+        }
+        return
     }
     if ($raw -and $raw.phase -ne 'claiming') {
         Write-RunnerLog 'recovering' @{phase=$raw.phase}
@@ -486,7 +749,11 @@ try {
     if ($raw) {
         $job = $raw.job
     } else {
-        $reply = Invoke-JobApi 'poll' @{agentVersion=$agentVersion;inventoryAttemptProtocol=$true;packageExceptions=$true;wantInstalledPackages=$true;reserveJob=$true;supportsRemoval=$true}
+        if (-not (Initialize-GoRuntime $PSCommandPath)) { return }
+        $windowsEvidence = $settings.channel -eq 'windows-update' -and $script:goReady
+        $reply = Invoke-JobApi 'poll' @{agentVersion=$agentVersion;trivyEvidence=$windowsEvidence;inventoryAttemptProtocol=$true;packageExceptions=$true;wantInstalledPackages=$true;reserveJob=$true;supportsRemoval=$true}
+        $rollback = $PSCommandPath + '.rollback'
+        if ($script:goReady -and [IO.File]::Exists($rollback)) { [IO.File]::Delete($rollback) }
         if ($reply.PSObject.Properties['agentUpdateAvailable'] -and $reply.agentUpdateAvailable) {
             try { if (Update-AgentRuntime) { return } } catch { Write-RunnerFailure $_ }
         }
@@ -499,13 +766,12 @@ try {
             $scanFailure = $null
             try {
                 $executable = (Get-Process -Id $PID).Path
-                $configLiteral = $Config.Replace("'","''")
-                $runnerLiteral = $PSCommandPath.Replace("'","''")
-                $command = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; " +
-                    "`$ErrorActionPreference = 'Stop'; & '$runnerLiteral' -Config '$configLiteral' -InventoryOnly | ConvertTo-Json -Depth 15 -Compress"
-                $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-                $scan = Invoke-HiddenProcess $executable @('-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',$encoded) 120000
-                if ($scan.code -ne 0 -or -not $scan.out.Trim()) { throw 'The agent received no inventory results.' }
+                $scan = Invoke-HiddenProcess $executable @('-NoLogo','-NoProfile','-NonInteractive',
+                    '-File',$PSCommandPath,'-Config',$Config,'-InventoryOnly','-InventoryJson') 120000
+                if ($scan.code -ne 0 -or -not $scan.out.Trim()) {
+                    Write-RunnerLog 'inventory-process-failed' @{exitCode=$scan.code;stdoutLength=$scan.out.Length;stderrLength=$scan.err.Length}
+                    throw ('The Windows inventory process returned no usable results (exit code {0}).' -f $scan.code)
+                }
                 $snapshot = ConvertFrom-Json -InputObject $scan.out
             } catch {
                 $scanFailure = [string]$_.Exception.Message
@@ -513,7 +779,7 @@ try {
                 if ($scanFailure.Length -gt 900) { $scanFailure = $scanFailure.Substring(0,900) }
                 Write-RunnerLog 'inventory-failed' @{message=$scanFailure}
             }
-            $inventoryPayload = @{packageExceptions=$true;wantInstalledPackages=$true;reserveJob=$true;supportsRemoval=$true}
+            $inventoryPayload = @{packageExceptions=$true;wantInstalledPackages=$true;reserveJob=$true;supportsRemoval=$true;trivyEvidence=$windowsEvidence}
             if ($attempt) { $inventoryPayload.inventoryAttempt = $attempt }
             if ($scanFailure) { $inventoryPayload.inventoryFailure = $scanFailure }
             else { $inventoryPayload.inventory = $snapshot }
@@ -527,8 +793,17 @@ try {
             Remove-LocalAgent $reply.removal.id
             return
         }
+        if ($windowsEvidence -and $reply.PSObject.Properties['trivyDue'] -and $reply.trivyDue) {
+            Invoke-CentralWindowsScan
+            return
+        }
         $job = $reply.job
         if ($null -eq $job) { return }
+    }
+    if (-not $raw -and $script:goReady -and
+            $job.PSObject.Properties['reservation']) {
+        Invoke-GoJob $job
+        return
     }
     if ([string]$job.id -cnotmatch '^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$') { throw 'Invalid job identifier.' }
     if ($job.PSObject.Properties['reservation']) {

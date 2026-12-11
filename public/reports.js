@@ -8,7 +8,7 @@ const e = value => String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':
 const date = new Intl.DateTimeFormat('en-GB',{dateStyle:'medium',timeStyle:'short',timeZone});
 const time = value=>value?date.format(value):'—';
 const scopes = {os:'Operating system',site:'Site',env:'Environment',group:'Host group',distribution:'Distribution'};
-const types = {patch:'Patch compliance',vulnerabilities:'Vulnerabilities (Linux)',winget:'WinGet'};
+const types = {patch:'Patch compliance',vulnerabilities:'Vulnerabilities (Linux)',winget:'WinGet','package-inventory':'Package inventory'};
 const cadence = {manual:'Manual only',once:'One time',daily:'Daily',weekly:'Weekly'};
 const states = {sending:['Sending','blue'],sent:['Accepted by SMTP','green'],partial:['Partially accepted','amber'],
   failed:['Failed','red'],unknown:['Unconfirmed','amber']};
@@ -29,15 +29,21 @@ const section = (title,description,content)=>'<section class="panel space-top"><
 const empty = text => '<div class="empty">'+e(text)+'</div>';
 const table = (labels,rows)=>'<div class="table-wrap"><table><thead><tr>'+labels.map(label=>'<th scope="col">'+e(label)+'</th>').join('')+'</tr></thead><tbody>'+rows+'</tbody></table></div>';
 const action = (label,type,id)=>'<button type="button" class="button" data-'+type+'="'+e(id)+'">'+label+'</button>';
-const scopeLabel = scope => Object.entries(scope).filter(([,v])=>v).map(([k,v])=>scopes[k]+': '+v).join(' · ') || 'All hosts';
+const scopeLabel = scope => Object.entries(scope).filter(([k,v])=>k==='hosts'?v.length:v).map(([k,v])=>k==='hosts'?v.length+' selected hosts':scopes[k]+': '+v).join(' · ') || 'All hosts';
 const status = report=>report.cadence==='manual'?tag('Manual','neutral'):!report.enabled?tag('Paused','neutral'):
   report.next_due?tag('Scheduled','blue'):tag('Finished','neutral');
 
-const demoPdf = (name,scope={},days=30,kind="patch") => reportApi+'/pdf?'+new URLSearchParams({name,days,kind,...scope});
+const demoPdf = (name,scope={},days=30,kind="patch") => {
+  const {hosts=[],...filters}=scope;
+  const params=new URLSearchParams({name,days,kind,...filters});
+  for (const id of hosts) params.append('hosts',id);
+  return reportApi+'/pdf?'+params;
+};
 
 function renderDemoReports() {
   const presets = [
     ['Linux vulnerability report',{kind:'vulnerabilities'},'Sample Linux scan coverage and findings'],
+    ['Package inventory',{kind:'package-inventory'},'Installed packages, Windows applications and updates'],
     ['WinGet application updates',{kind:'winget'},'WinGet update offers and job issues'],
     ['Fleet patch compliance',{},'All sample hosts across Linux and Windows'],
     ['Linux patch compliance',{os:'Linux'},'Linux package updates and repository version differences'],
@@ -93,14 +99,22 @@ function reportFields(report) {
     const values=[...new Set([...choices,report.scope[key]].filter(Boolean))];
     return field(label,select(key,[['All',''],...values.map(v=>[v,v])],report.scope[key]||''));
   }).join('');
+  const hostNames=new Map((data.options.hosts??[]).map(host=>[host.id,host.name]));
+  const selected=new Set(report.scope.hosts??[]);
+  const hostIds=new Set([...hostNames.keys(),...selected]);
+  const hostPicker='<fieldset class="field full report-host-picker"><legend>Hosts</legend><p id="report-host-count" role="status"></p>'+
+    '<input type="search" name="hostSearch" placeholder="Search hosts…" aria-label="Search hosts">'+
+    '<div class="report-host-list">'+[...hostIds].map(id=>
+      '<label class="report-host-row" data-report-host><input type="checkbox" name="hosts" value="'+e(id)+'"'+
+      (selected.has(id)?' checked':'')+ '><span>'+e(hostNames.get(id)??('Unavailable host ('+id+')'))+'</span></label>').join('')+'</div></fieldset>';
   return field('Report name','<input name="name" required maxlength="120" value="'+e(report.name)+'">',true)+field('Report type',select('kind',Object.entries(types).map(([id,label])=>[label,id]),report.kind || 'patch'))+filters+
-    field('Issue history (days)','<input type="number" min="1" max="365" required name="days" value="'+report.days+'">');
+    field('Issue history (days)','<input type="number" min="1" max="365" required name="days" value="'+report.days+'">')+hostPicker;
 }
 function syncReportFields(resetDistribution = false) {
   const fields=dialog.querySelector('form').elements;
   if (!fields.kind) return;
   const vulnerability=fields.kind.value==='vulnerabilities';
-  fields.days.closest('label').hidden=vulnerability;
+  fields.days.closest('label').hidden=vulnerability || fields.kind.value==='package-inventory';
   fields.os.closest('label').hidden=vulnerability || fields.kind.value==='winget';
   if (resetDistribution) {
     const os=vulnerability?'Linux':fields.kind.value==='winget'?'Windows':fields.os.value;
@@ -109,10 +123,26 @@ function syncReportFields(resetDistribution = false) {
     fields.distribution.replaceChildren(new Option('All',''),...choices.map(value=>new Option(value,value)));
     fields.distribution.value=choices.includes(previous)?previous:'';
   }
+  const hostById=new Map((data.options.hosts??[]).map(host=>[host.id,host]));
+  const os=vulnerability?'Linux':fields.kind.value==='winget'?'Windows':fields.os.value;
+  const search=fields.hostSearch.value.trim().toLowerCase();
+  let selected=0;
+  for (const label of dialog.querySelectorAll('[data-report-host]')) {
+    const checkbox=label.querySelector('input');
+    const host=hostById.get(checkbox.value);
+    const matches=host && (!os || host.os===os) &&
+      ['site','env','group','distribution'].every(key=>!fields[key].value || host[key]===fields[key].value);
+    label.hidden=!checkbox.checked && (!matches || !host.name.toLowerCase().includes(search));
+    if (checkbox.checked) selected++;
+  }
+  dialog.querySelector('#report-host-count').textContent=selected?
+    selected+' selected · report filters also apply':'All hosts matching the report filters';
+
 }
 function selectedScope(form) {
-  return Object.fromEntries(Object.keys(scopes).map(key=>[key,key==='os' && form.get('kind')==='vulnerabilities'?'Linux':
+  const scope=Object.fromEntries(Object.keys(scopes).map(key=>[key,key==='os' && form.get('kind')==='vulnerabilities'?'Linux':
     key==='os' && form.get('kind')==='winget'?'Windows':String(form.get(key)??'')]));
+  return {...scope,hosts:form.getAll('hosts')};
 }
 function demoReportForm() {
   open('New demo report','Choose which sample hosts and patch results to include.',
@@ -156,7 +186,7 @@ function deliveryFields() {
 }
 $('#new-report').addEventListener('click',()=>edit());
 $('#reload').addEventListener('click',()=>refresh().catch(error=>message(error.message)));
-dialog.addEventListener('change',event=>{if(['kind','os'].includes(event.target.name)) syncReportFields(true); if(event.target.name==='cadence') deliveryFields();});
+dialog.addEventListener('change',event=>{if(event.target.name!=='cadence') syncReportFields(['kind','os'].includes(event.target.name)); if(event.target.name==='cadence') deliveryFields();});
 dialog.addEventListener('click',event=>{if(event.target.closest('[data-close]')&&!dialog.querySelector('[type=submit]').disabled)dialog.close();});
 dialog.addEventListener('cancel',event=>{if(dialog.querySelector('[type=submit]').disabled)event.preventDefault();});
 dialog.addEventListener('submit',async event=>{
@@ -195,3 +225,5 @@ if (demo) {
   });
 }
 refresh().catch(error=>message(error.message));
+
+dialog.addEventListener('input',event=>{if(event.target.name==='hostSearch') syncReportFields();});

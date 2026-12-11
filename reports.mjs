@@ -1,3 +1,4 @@
+import {packageInventory} from './package-inventory.mjs';
 import { timeZone } from './timezone.mjs';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -92,9 +93,13 @@ export function reports(db, readInventory, env = process.env, clock = Date.now, 
     const name=typeof body.name==='string'?body.name.trim():'';
     requireValue(name && name.length<=120 && !/[\x00-\x1f\x7f]/.test(name),'Enter a report name of up to 120 characters.');
     const scope = Object.fromEntries(scopeFields.map(key=>[key,typeof body.scope?.[key]==='string'?body.scope[key].trim().slice(0,200):'']));
+    const selectedHosts=body.scope?.hosts ?? [];
+    requireValue(Array.isArray(selectedHosts) && selectedHosts.every(id=>typeof id==='string' && id.length>0 && id.length<=200),
+      'Choose valid hosts.');
+    scope.hosts=[...new Set(selectedHosts)];
     requireValue(!scope.os || ['Linux','Windows'].includes(scope.os),'Choose a valid operating system.');
     const kind=body.kind ?? earlier?.kind ?? 'patch';
-    requireValue(['patch','vulnerabilities','winget'].includes(kind),'Choose a valid report type.');
+    requireValue(['patch','vulnerabilities','winget','package-inventory'].includes(kind),'Choose a valid report type.');
     if (kind==='winget') scope.os='Windows';
     if (kind==='vulnerabilities') scope.os='Linux';
     const days=Number(body.days ?? 30);
@@ -123,7 +128,12 @@ export function reports(db, readInventory, env = process.env, clock = Date.now, 
   async function pdf(report) {
     const winget=report.kind==='winget';
     const inventory=readInventory(winget?'winget':undefined);
-    inventory.details=inventory.details.filter(host=>scopeFields.every(key=>!report.scope[key] || host[key]===report.scope[key]));
+    inventory.details=inventory.details.filter(host=>scopeFields.every(key=>!report.scope[key] || host[key]===report.scope[key]) &&
+      (!report.scope.hosts?.length || report.scope.hosts.includes(host.id)));
+    if (report.kind==='package-inventory') {
+      const packages=packageInventory(db)(new URLSearchParams(report.scope),detailsLimit,inventory.details.map(host=>host.id));
+      return makeReportPdf(report,inventory,packages);
+    }
     if (report.kind==='vulnerabilities') {
       const hosts=inventory.details.filter(host=>host.os==='Linux');
       const ids=JSON.stringify(hosts.map(host=>host.id));
@@ -249,6 +259,8 @@ export function reports(db, readInventory, env = process.env, clock = Date.now, 
     const hosts=readInventory().details;
     const sort = (a,b)=>a.localeCompare(b,'en',{numeric:true});
     const result=Object.fromEntries(scopeFields.filter(key=>key!=='distribution').map(key=>[key,readOptions(key).sort(sort)]));
+    result.hosts=hosts.map(({id,name,os,distribution,site,env,group})=>({id,name,os,distribution,site,env,group}))
+      .sort((a,b)=>sort(a.name,b.name));
     result.distributions=Object.fromEntries(['Linux','Windows'].map(os=>[os,
       [...new Set(hosts.filter(host=>host.os===os).map(host=>host.distribution).filter(Boolean))].sort(sort)
     ]));
@@ -256,7 +268,7 @@ export function reports(db, readInventory, env = process.env, clock = Date.now, 
   }
   function preview(params) {
     const report=values({kind:params.get('kind'),name:params.get('name') ?? 'Sample patch compliance report',days:params.get('days') ?? 30,
-      scope:Object.fromEntries(scopeFields.map(key=>[key,params.get(key)]))},clock());
+      scope:{...Object.fromEntries(scopeFields.map(key=>[key,params.get(key)])),hosts:params.getAll('hosts')}},clock());
     return pdf({...report,demo:true});
   }
   function readOptions(key) {

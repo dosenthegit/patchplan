@@ -34,7 +34,8 @@ function Invoke-PatchplanRequest {
         [string]$Token,
         [ValidateSet('SystemDefault','Tls12','Tls13')][string]$TlsPolicy = 'SystemDefault',
         [string]$CertPath,
-        [switch]$AllowHttp
+        [switch]$AllowHttp,
+        [switch]$UseDotNet
     )
 
     if (-not $Server.IsAbsoluteUri -or $Server.AbsolutePath -ne '/' -or $Server.Query -or
@@ -54,7 +55,7 @@ function Invoke-PatchplanRequest {
         if (-not $certificate.HasPrivateKey) { throw 'The device certificate must have an accessible private key.' }
     }
 
-    $curl = Get-PatchplanCurl
+    $curl = if (-not $UseDotNet) { Get-PatchplanCurl }
     if (-not $curl) {
         $request = @{Uri=$uri; Method='Post'; ContentType='application/json; charset=utf-8'
             Body=[Text.Encoding]::UTF8.GetBytes($body); Headers=@{Authorization='Bearer '+$Token}
@@ -80,7 +81,7 @@ function Invoke-PatchplanRequest {
         'silent'
         'connect-timeout = 10'
         'max-time = 30'
-        'max-filesize = 2000000'
+        ('max-filesize = ' + $(if ($Operation -eq 'poll' -and $Payload.ContainsKey('windowsRuntimeArtifact')) { '8000000' } else { '2000000' }))
         'write-out = "\n%{http_code}"'
     )
     if ($Server.Scheme -eq 'https') {

@@ -11,7 +11,7 @@ on:
 
 jobs:
   windows-agent:
-    name: Windows PowerShell agent journal
+    name: Windows agent checks
     runs-on: windows-2022
     permissions:
       contents: read
@@ -24,6 +24,28 @@ jobs:
       - name: Verify the Windows agent journal on Windows PowerShell 5.1
         shell: powershell
         run: .\scripts\windows-journal.test.ps1
+      - name: Verify Windows runtime rollback on Windows PowerShell 5.1
+        shell: powershell
+        run: .\scripts\windows-runtime-upgrade.test.ps1
+      - name: Verify Windows Go job recovery
+        shell: pwsh
+        working-directory: agents/windows/go
+        run: go test ./...
+      - name: Build and verify Windows Go inventory
+        working-directory: agents/windows/go
+        shell: pwsh
+        run: |
+          go build -o "$env:RUNNER_TEMP\patchplan-windows-inventory.exe" .
+          if ($LASTEXITCODE -ne 0) { throw 'Windows Go compilation failed.' }
+          $inventory = & "$env:RUNNER_TEMP\patchplan-windows-inventory.exe" --evidence | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $inventory.platform -ne 'windows' -or
+              $inventory.build -notmatch '^\d+\.\d+$' -or @($inventory.apps).Count -lt 1) {
+            throw 'Windows registry inventory verification failed.'
+          }
+
+      - name: Verify the Windows Go and PowerShell job bridge
+        shell: pwsh
+        run: .\scripts\windows-go-bridge.test.ps1 -Executable "$env:RUNNER_TEMP\patchplan-windows-inventory.exe"
 
   image:
     name: Container checks
@@ -87,7 +109,7 @@ jobs:
           fi
           npm_container audit --omit=dev --audit-level=high
           docker run --rm --network none -e PATCHPLAN_TIMEZONE=Europe/Stockholm -v "$GITHUB_WORKSPACE:/src:ro" -w /src "$base_image" \
-            node --test scripts/schedule-claim.test.mjs
+            node --test scripts/schedule-claim.test.mjs scripts/windows-central.test.mjs
           sha256sum package-lock.json
 
       - name: Build and verify the image
@@ -128,6 +150,17 @@ jobs:
           docker exec "$runner" test -x /app/agents/go/build/patchplan-agent-linux-arm64
           docker exec "$runner" cat /app/agents/go/build/patchplan-agent-linux-arm64 |
             python3 -c 'import struct, sys; data = sys.stdin.buffer.read(); sys.exit(0 if len(data) >= 64 and data[:6] == b"\x7fELF\x02\x01" and struct.unpack_from("<H", data, 18)[0] == 183 else "Expected a 64-bit AArch64 ELF agent.")'
+          docker exec "$runner" node --input-type=module -e '
+            import { agentBundle, agentRuntime, windowsAgentArtifact } from "./agent-download.mjs";
+            import { readFileSync } from "node:fs";
+            const {version} = JSON.parse(readFileSync("./package.json"));
+            if (JSON.stringify(windowsAgentArtifact()).length > 7500000) throw new Error("Windows runtime artifact exceeds its download limit");
+            for (const bundle of [agentBundle("windows-update",version),agentRuntime("windows-update",version)]) {
+              const runner = Buffer.from(bundle.files["Runner.ps1"],"base64").toString();
+              if (!/inventoryHash = .[a-f0-9]{64}/.test(runner) || JSON.stringify(bundle).length > 1900000) {
+                throw new Error("Windows Go inventory artifact missing or exceeds the agent download limit");
+              }
+            }'
           docker exec "$runner" sh -c 'test -s "$SSL_CERT_FILE"'
           docker exec "$runner" sh -c 'test -s /app/LICENSE && test -s /app/licenses/trivy/LICENSE && test -s /app/licenses/trivy/NOTICE'
           docker exec -i "$runner" node --input-type=module < scripts/container-smoke.mjs

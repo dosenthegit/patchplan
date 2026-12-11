@@ -15,12 +15,15 @@ COPY package.json ./package.json
 COPY agents/go/go.mod ./go.mod
 COPY agents/go/main.go ./main.go
 COPY agents/go/main_test.go ./main_test.go
+COPY agents/windows/go/ ./windows/
 RUN patchplan_version="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' package.json)" \
     && test -n "$patchplan_version" \
     && mkdir -p /out \
     && go test ./... \
     && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.version=$patchplan_version" -o /out/patchplan-agent-linux-amd64 . \
-    && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.version=$patchplan_version" -o /out/patchplan-agent-linux-arm64 .
+    && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.version=$patchplan_version" -o /out/patchplan-agent-linux-arm64 . \
+    && cd windows \
+    && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/patchplan-windows-inventory.exe .
 
 FROM ghcr.io/aquasecurity/trivy:0.77.0 AS trivy
 
@@ -36,7 +39,7 @@ COPY package*.json ./
 COPY --from=build /app/dist/server/index.js dist/server/index.js
 COPY --from=go-agent /out/ /app/agents/go/build/
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
-COPY timezone.mjs server.mjs schedule.mjs vulnerabilities.mjs trivy-central.mjs inventory.mjs patch-management.mjs reports.mjs report-pdf.mjs demo.mjs security.mjs agent-download.mjs home-login.mjs ./
+COPY timezone.mjs server.mjs schedule.mjs vulnerabilities.mjs trivy-central.mjs windows-central.mjs inventory.mjs patch-management.mjs package-inventory.mjs reports.mjs report-pdf.mjs demo.mjs security.mjs agent-download.mjs home-login.mjs ./
 COPY agents/ agents/
 COPY --from=build /app/public/model.js public/model.js
 COPY drizzle/*.sql drizzle/

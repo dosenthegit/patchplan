@@ -1,6 +1,6 @@
 # Patchplan
 
-Version 2.0.98
+Version 2.0.130
 
 Self-hosted patch management for Linux and Windows. Track inventory and update offers, schedule controlled patching and restarts, and review rollout, compliance and vulnerability reports.
 
@@ -102,25 +102,26 @@ Add the host in **Host inventory**, then open **Agent status → Manage token** 
 
 For Home mode, register a host with its actual client IP, or a hostname/FQDN that resolves to that IP inside the Patchplan container. The signed Linux bootstrap link expires after 15 minutes. If curl or wget reports HTTP 401, use **Refresh Linux command** and copy the full command, including its download ticket.
 
-The complete agent files are in `agents/`. For a Home-mode Linux installation:
+For a Home-mode Linux installation:
 
 ```bash
 cd agents/linux
 sudo bash install.sh https://patchplan.example.com
 ```
 
+For Windows, download the channel-specific `Get-PatchplanAgent.ps1` from **Agent status → Install agent** and run it on the registered host. This bootstrap retrieves the rendered Windows runtime from your Patchplan server; do not install or update a Windows host by running the placeholder `Runner.ps1` or `Install-Runner.ps1` directly from the source archive.
+
 For Windows Update:
 
 ```powershell
-Set-Location agents\windows
-.\Install-Runner.ps1 -Channel windows-update -Server https://patchplan.example.com
+.\Get-PatchplanAgent.ps1 -Channel windows-update
 ```
 
 Use `-Channel winget` for the WinGet agent and its separate token. Use `--allow-http` on Linux or `-AllowHttp` on Windows only for a direct HTTP agent test. Agent file downloads through Patchplan require HTTPS.
 
 In **Agent status**, **Update agent** queues a newer agent version for one channel, **Migrate to Go** queues a runtime migration for an eligible Python agent, and **Update all agents** queues every eligible registered channel. Automatic runtime updates are disabled by default. To enable them, set `PATCHPLAN_AGENT_AUTO_UPDATE=true` on the server and recreate the container. Updates wait until the channel can poll without active maintenance or an unreported result. They preserve registration and agent configuration. Supported Linux Python installs can migrate to Go through this flow; a watchdog restores Python if Go does not check in. Windows Update and WinGet remain PowerShell agents. See the [Go agent notes](agents/go/README.md) for supported hosts and current limitations.
 
-Agents older than 2.0.29 need a one-time local update from the complete agent directory. On Linux, run `sudo bash install.sh --update`. On Windows, run `Install-Runner.ps1 -Channel windows-update -Update`, or choose `winget` and the same user and mode as the existing installation.
+Agents older than 2.0.29 need a one-time local update. On Linux, run `sudo bash install.sh --update`. To update Windows without changing its registration, download a fresh channel-specific `Get-PatchplanAgent.ps1` from **Agent status → Install agent** and run `Get-PatchplanAgent.ps1 -Channel windows-update -Update` in elevated PowerShell. For per-user WinGet, use `-Channel winget -Update` as the installed Windows user. Add `-WinGetSystem` for a system-wide WinGet installation. The updater retrieves the rendered runtime from Patchplan and refuses to replace files while the agent is running.
 
 ## Operations
 
@@ -135,6 +136,16 @@ Supported package families are Debian, Ubuntu, Alpine, RHEL, Rocky Linux, AlmaLi
 **Unique CVEs** counts each CVE once per host. **Package findings** counts each advisory, package and installed version combination once, so different affected packages or versions remain visible. Both counts are available in the web interface and PDF reports. Run a new scan after upgrading to 2.0.98 to get the revised counts. Existing reports retain their original results.
 
 Allow outbound HTTPS access from the Patchplan container to Trivy's vulnerability database registries. Trivy downloads current databases during scans and caches them under `/data/trivy` on the persistent data volume. Database updates do not require a new Patchplan image. Partial evidence, unsupported OS releases and scan failures are reported in the interface.
+
+#### Package inventory
+
+Search the latest reported Linux packages and Windows software by package, publisher, host or version. Filter by operating system, distribution, site, environment, host group, host, scope, version status or reported security update. **Show hosts** opens matching installations across hosts. Linux package rows come from the patch inventory and include installed versions, reported candidates and repository differences.
+
+#### Windows application inventory
+
+Open **Package inventory**, select a host and choose **Refresh application inventory**. The Windows Update agent reads machine-wide applications from both uninstall registry views. Select **Show hosts** beside an application to see the reporting hosts, installed versions and inventory timestamps. Results reflect the latest available inventory for each host. CVE assessment is available for Linux hosts.
+
+If a Windows or Linux Go agent repeatedly fails to resume a journaled job, an administrator can queue a runtime update. The recovery update requires HTTPS and an idle host with no job in the server's running state. It preserves any unknown job and its local journal for verification. A Windows candidate also runs an inventory probe before installation, and its previous runner is retained until polling succeeds.
 
 If outbound HTTPS is intercepted by a TLS proxy, mount its public root CA as a read-only PEM file and set `PATCHPLAN_TRIVY_CA_FILE` to the path inside the container. TLS verification remains enabled.
 

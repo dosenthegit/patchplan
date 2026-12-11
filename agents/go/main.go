@@ -370,13 +370,21 @@ func (a *agent) work() error {
 			journalRecovery=true
 		}
 	} else if !errors.Is(err,os.ErrNotExist) { return fmt.Errorf("read pending job journal: %w",err) }
-	if pending.ID!="" { return a.resume(journalPath,pending) }
+	var resumeErr error
+	if pending.ID!="" {
+		resumeErr=a.resume(journalPath,pending)
+		if resumeErr==nil { return nil }
+	}
 	var updateReply map[string]json.RawMessage
 	updateCheck:=map[string]any{"agentRuntime":"go","agentVersion":version,"architecture":runtime.GOARCH,"checkAgentUpdate":true}
-	if err:=a.request(context.Background(),"poll",updateCheck,&updateReply); err!=nil { return err }
+	if resumeErr!=nil { updateCheck["journalRecovery"]=true }
+	if err:=a.request(context.Background(),"poll",updateCheck,&updateReply); err!=nil {
+		if resumeErr!=nil { return errors.Join(resumeErr,err) }; return err
+	}
 	if raw,ok:=updateReply["update"]; ok&&string(raw)!="null" {
 		if err:=a.updateRuntime(updateReply); err!=nil { fmt.Fprintln(os.Stderr,"Patchplan Go agent update:",safeError(err)) } else { return nil }
 	}
+	if resumeErr!=nil { return resumeErr }
 	var reply map[string]json.RawMessage
 	payload:=map[string]any{"agentRuntime":"go","agentVersion":version,"trivyEvidence":true,"packageExceptions":true,"inventoryAttemptProtocol":true,"wantInstalledPackages":true,"wantRepoPackages":detectManager()=="apt-get","reserveJob":true,"supportsRemoval":true}
 	if journalRecovery { payload["agentRecovery"]=map[string]bool{"journalInvalid":true} }
@@ -874,10 +882,33 @@ func applyUpdates(names,excluded []string) result {
 	if err!=nil && manager=="zypper" { var ee *exec.ExitError; if errors.As(err,&ee)&&ee.ExitCode()==102 { err=nil; zypperReboot=true } }
 	if err!=nil { return result{State:"failed",Message:"Package manager failed: "+safeError(err),PackageOutput:packageOutput,Reboot:rebootRequired(manager)} }
 	updated,err:=installedVersions(manager); if err!=nil { return result{State:"unknown",Message:"Updates ran, but installed package versions could not be re-read.",PackageOutput:packageOutput,Reboot:rebootRequired(manager)} }
-	changes:=[]string{}; for n,v:=range updated { if installed[n]!=v { changes=append(changes,fmt.Sprintf("%s %s → %s",n,installed[n],v)) } }; sort.Strings(changes)
+	changes:=[]string{}
+	requested:=map[string]bool{}
+	for _,name:=range names { requested[name]=true }
+	otherChanges:=0
+	for name,newVersion:=range updated {
+		oldVersion:=installed[name]
+		if oldVersion==newVersion { continue }
+		base:=strings.SplitN(name,":",2)[0]
+		if manager=="dnf" || manager=="dnf5" || manager=="zypper" {
+			if i:=strings.LastIndex(base,"."); i>0 { base=base[:i] }
+		}
+		if len(requested)>0 && (oldVersion=="" || !requested[name] && !requested[base]) {
+			otherChanges++
+			continue
+		}
+		changes=append(changes,fmt.Sprintf("%s %s → %s",name,oldVersion,newVersion))
+	}
+	sort.Strings(changes)
 	reboot:=rebootRequired(manager)||zypperReboot
 	if manager=="apk" { for n,v:=range updated { if strings.HasPrefix(n,"linux-")&&installed[n]!=v { reboot=true } } }
-	if len(changes)>0 { return result{State:"installed",Message:"Package versions changed after the update.",Installed:limitReportText(strings.Join(changes,"\n"),15000),PackageOutput:packageOutput,Reboot:reboot} }
+	if len(names)>0 && len(changes)==0 && otherChanges>0 {
+		return result{State:"action",Message:fmt.Sprintf("No selected package changed version. %d other packages changed.",otherChanges),PackageOutput:packageOutput,Reboot:reboot}
+	}
+	if len(changes)>0 {
+		message:="Package versions changed after the update."
+		if otherChanges>0 { message=fmt.Sprintf("Selected package versions changed. %d other packages also changed.",otherChanges) }
+		return result{State:"installed",Message:message,Installed:limitReportText(strings.Join(changes,"\n"),15000),PackageOutput:packageOutput,Reboot:reboot} }
 	return result{State:"noop",Message:"No package versions changed.",PackageOutput:packageOutput,Reboot:reboot}
 }
 

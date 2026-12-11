@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { decodePackageEvidence } from './trivy-central.mjs';
+import { decodeWindowsEvidence, applicationKey } from './windows-central.mjs';
 import { InputError } from './schedule.mjs';
 
 const hour = 3600000;
@@ -36,27 +37,43 @@ export function vulnerabilities(db, central) {
       query('UPDATE trivy_scan SET lease=?,expires=? WHERE host=?').run(id,now+10*60000,host);
       return {id};
     },
-    acceptEvidence(host, body, now) {
+    acceptEvidence(host, body, now, windows=false) {
       const row=get.get(host);
       if (!row?.lease || row.lease!==body.id || row.expires<=now) throw new InputError('The Trivy scan request expired.',409);
-      const evidence=decodePackageEvidence(body.evidence);
-      query('INSERT INTO trivy_input (host,lease,payload) VALUES(?,?,?) ON CONFLICT(host) DO NOTHING')
+      let evidence;
+      try { evidence=windows ? decodeWindowsEvidence(body.evidence) : decodePackageEvidence(body.evidence); }
+      catch (error) { if (!windows) throw error; throw new InputError('Invalid Windows inventory.'); }
+      const inserted=query('INSERT INTO trivy_input (host,lease,payload) VALUES(?,?,?) ON CONFLICT(host) DO NOTHING')
         .run(host,body.id,JSON.stringify(evidence));
-      query('UPDATE trivy_scan SET expires=? WHERE host=?').run(now+24*hour,host);
+      if (inserted.changes) query('UPDATE trivy_scan SET expires=? WHERE host=?').run(now+24*hour,host);
       return {accepted:true};
     },
-    nextInput(now) {
-      return query(`SELECT i.host,i.lease AS id,i.payload FROM trivy_input i JOIN trivy_scan s ON s.host=i.host
-        JOIN schedule_runner r ON r.host=i.host AND r.channel='linux'
-        WHERE s.lease=i.lease AND s.expires>? ORDER BY i.rowid LIMIT 1`).get(now);
+    nextInput(now, platform=null) {
+      return query(`SELECT i.host,i.lease AS id,i.payload,s.expires-86400000 AS evidenceReceived FROM trivy_input i JOIN trivy_scan s ON s.host=i.host
+        JOIN schedule_runner r ON r.host=i.host AND r.channel=CASE json_extract(i.payload,'$.platform') WHEN 'windows' THEN 'windows-update' ELSE 'linux' END
+        WHERE s.lease=i.lease AND s.expires>? AND (? IS NULL OR
+        (CASE WHEN json_extract(i.payload,'$.platform')='windows' THEN 'windows' ELSE 'linux' END)=?) ORDER BY i.rowid LIMIT 1`).get(now,platform,platform);
     },
     save(host, body, now) {
       const row=get.get(host);
       if (!row?.lease || row.lease!==body.id || row.expires<=now) throw new InputError('The Trivy scan request expired.',409);
       const report=body.report;
-      if (!outcomes.includes(report?.status) || !Array.isArray(report.findings) || report.findings.length>1500 ||
+      const windows=report?.platform==='windows' && report.source==='central';
+      if (!outcomes.includes(report?.status) || !Array.isArray(report.findings) || report.findings.length>(windows?50000:1500) ||
           !Number.isSafeInteger(report.total) || report.total<report.findings.length) throw new InputError('Invalid Trivy report.');
-      const scopes=['running','other-kernel','build','other','unknown'];
+      if (windows) {
+        const previous=row.result && JSON.parse(row.result);
+        const snapshot=report.status==='failed' && previous?.platform==='windows' ? previous : report;
+        const data={platform:'windows',source:'central',status:report.status,os:snapshot.os,
+          applications:(snapshot.applications??[]).map(({publisher,name,installed})=>({publisher,name,installed})),
+          inventoryReceived:snapshot===report?(report.status==='failed'?null:now):(Object.hasOwn(snapshot,'inventoryReceived')?snapshot.inventoryReceived:(snapshot.applications?row.received:null)),
+          reason:safe(report.reason,200),findings:[],total:0};
+        query('UPDATE trivy_scan SET lease=NULL,expires=NULL,queued=NULL,received=?,result=?,next_due=? WHERE host=?')
+          .run(now,JSON.stringify(data),row.interval?now+row.interval*hour:null,host);
+        query('DELETE FROM trivy_input WHERE host=? AND lease=?').run(host,body.id);
+        return {accepted:true};
+      }
+      const scopes=windows ? ['windows-os','third-party'] : ['running','other-kernel','build','other','unknown'];
       const scopeCounts=report.scopeCounts && Object.fromEntries(scopes.filter(scope=>
         Number.isSafeInteger(report.scopeCounts[scope]) && report.scopeCounts[scope]>=0 && report.scopeCounts[scope]<=report.total
       ).map(scope=>[scope,report.scopeCounts[scope]]));
@@ -70,6 +87,11 @@ export function vulnerabilities(db, central) {
         vendorName:safe(item.vendorName,40),
         vendorSeverity:Number.isInteger(item.vendorSeverity)&&item.vendorSeverity>=0&&item.vendorSeverity<=4?item.vendorSeverity:null,
         title:safe(item.title,240),
+        fixConflict:windows && item.fixConflict===true,
+        evidence:windows && Array.isArray(item.evidence)?item.evidence.slice(0,8).filter(entry=>entry && typeof entry==='object').map(entry=>({
+          source:safe(entry.source,160),product:safe(entry.product,160),version:safe(entry.version,120),
+          range:safe(entry.range,320),fixed:safe(entry.fixed,120)
+        })):undefined,
       })).filter(item=>item.id && item.package && item.installed);
       const uniqueCves=report.source==='central' && Number.isSafeInteger(report.uniqueCves) &&
         report.uniqueCves>=0 && report.uniqueCves<=report.total ? report.uniqueCves : undefined;
@@ -77,7 +99,14 @@ export function vulnerabilities(db, central) {
         uniqueCves===undefined && report.total>findings.length) ? 'partial' : report.status;
       query('DELETE FROM trivy_input WHERE host=?').run(host);
       query(`UPDATE trivy_scan SET lease=NULL,expires=NULL,queued=NULL,received=?,result=?,next_due=? WHERE host=?`).run(
-        now,JSON.stringify({status,findings,scopeCounts,uniqueCves,runningKernel:safe(report.runningKernel,160),container:['lxc','docker','podman','container'].includes(report.container)?report.container:'',runningKernelMatched:report.runningKernelMatched===true,total:report.total,os:safe(report.os,100),reason:safe(report.reason,200),source:report.source==='central'?'central':'host',
+        now,JSON.stringify({status,findings,scopeCounts,uniqueCves,platform:windows?'windows':undefined,runningKernel:safe(report.runningKernel,160),container:['lxc','docker','podman','container'].includes(report.container)?report.container:'',runningKernelMatched:report.runningKernelMatched===true,total:report.total,os:safe(report.os,100),reason:safe(report.reason,windows?700:200),source:report.source==='central'?'central':'host',
+          applications:windows && Array.isArray(report.applications)?report.applications.slice(0,2000).map(app=>({
+            publisher:safe(app.publisher,160),name:safe(app.name,160),installed:safe(app.installed,160),assessed:app.assessed===true,coverage:safe(app.coverage,20),matchProduct:safe(app.matchProduct,160),matchVersion:safe(app.matchVersion,160)
+          })):undefined,
+          catalogSource:windows?safe(report.catalogSource,160):undefined,
+          catalogUpdated:windows&&Number.isFinite(report.catalogUpdated)?report.catalogUpdated:undefined,
+          queueWaitMs:Number.isSafeInteger(report.queueWaitMs)?report.queueWaitMs:undefined,
+          scanDurationMs:Number.isSafeInteger(report.scanDurationMs)?report.scanDurationMs:undefined,
           packages:Number.isSafeInteger(report.packages)?report.packages:undefined}),
         row.interval ? now+row.interval*hour : null,host);
       return {accepted:true};
@@ -102,19 +131,37 @@ export function vulnerabilities(db, central) {
     list(hosts, registered, removingHosts, now) {
       const rows = new Map(query(`SELECT host,available,last_seen,interval,queued,next_due,lease,expires,received,
         json_extract(result,'$.status') AS status,json_extract(result,'$.total') AS total,json_extract(result,'$.uniqueCves') AS uniqueCves, json_extract(result,'$.scopeCounts.running') AS runningCVEs FROM trivy_scan`).all().map(row=>[row.host,row]));
-      return hosts.filter(host=>host.os==='Linux' && !removingHosts.has(host.id)).map(({id,name,site,env,group})=>{
+      return hosts.filter(host=>(host.os==='Linux' || central && host.os==='Windows') && !removingHosts.has(host.id)).map(({id,name,site,env,group,os})=>{
         const row=rows.get(id);
         const lastContact=registered.get(id);
         const capabilityKnown=Boolean(row && lastContact!=null && lastContact>=row.last_seen);
         const active=capabilityKnown && row.available===(central?2:1);
-        return {id,name,site,env,group,available:active, capabilityStatus:active?'ready':capabilityKnown?'unavailable':registered.has(id)?'awaiting':'unregistered',lastSeen:active?row.last_seen:null,
+        return {id,name,site,env,group,os,available:active, capabilityStatus:active?'ready':capabilityKnown?'unavailable':registered.has(id)?'awaiting':'unregistered',lastSeen:active?row.last_seen:null,
           status:row?.status, received:row?.received, total:row?.total, uniqueCves:row?.uniqueCves, runningCVEs:row?.runningCVEs,
           running:Boolean(row?.lease && row.expires>now), queued:row?.queued!=null, hours:row?.interval ?? 0, next:row?.next_due};
       });
     },
-    detail(host) {
+    applicationHosts(hosts,app) {
+      const byId=new Map(hosts.filter(host=>host.os==='Windows').map(host=>[host.id,host.name]));
+      const key=applicationKey(app), matches=[];
+      for (const row of query(`SELECT host,received,json_extract(result,'$.inventoryReceived') AS collected,
+        json_extract(result,'$.applications') AS apps FROM trivy_scan WHERE json_extract(result,'$.platform')='windows'`).iterate()) {
+        if (!byId.has(row.host) || !row.apps) continue;
+        const versions=new Set(JSON.parse(row.apps).filter(item=>applicationKey(item)===key).map(item=>item.installed));
+        if (versions.size) matches.push({id:row.host,name:byId.get(row.host),versions:[...versions],received:row.collected??row.received});
+      }
+      return matches.sort((a,b)=>a.name.localeCompare(b.name));
+    },
+    detail(host, full=false) {
       const row=get.get(host);
-      return row?.result ? {received:row.received,...JSON.parse(row.result)} : null;
+      if (!row?.result) return null;
+      const report=JSON.parse(row.result);
+      if (report.platform==='windows') {
+        return {platform:'windows',received:row.received,status:report.status==='failed'?'failed':'completed',
+          inventoryReceived:Object.hasOwn(report,'inventoryReceived')?report.inventoryReceived:(report.applications?row.received:null),os:report.os,applications:report.applications??[],
+          reason:report.status==='failed'?report.reason:''};
+      }
+      return {received:row.received,...report};
     }
   };
 }

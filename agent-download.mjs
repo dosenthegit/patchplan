@@ -1,6 +1,7 @@
 import { lookup } from 'node:dns/promises';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { gzipSync } from 'node:zlib';
 import { isIP } from 'node:net';
 import { InputError } from './schedule.mjs';
 
@@ -51,10 +52,30 @@ export function agentBootstrap(channel, origin) {
   return {filename:platform.bootstrap,body};
 }
 
+let windowsArtifact;
+export function windowsAgentArtifact(hash) {
+  if (!windowsArtifact) {
+    const binary=readFileSync(new URL('./agents/go/build/patchplan-windows-inventory.exe',import.meta.url));
+    windowsArtifact={sha256:createHash('sha256').update(binary).digest('hex'),gzip:gzipSync(binary).toString('base64')};
+  }
+  if (hash!==undefined && hash!==windowsArtifact.sha256) throw new InputError('Windows agent artifact changed.',409);
+  return windowsArtifact;
+}
+
+function windowsRunner() {
+  const script=read(windows,'Runner.ps1').toString('utf8');
+  try {
+    return script.replace('# PATCHPLAN_WINDOWS_INVENTORY',()=>"$script:inventoryHash = '"+windowsAgentArtifact().sha256+"'");
+  } catch (error) {
+    if (error.code==='ENOENT') return script;
+    throw error;
+  }
+}
+
 export function agentBundle(channel,version) {
   const platform = channels.get(channel);
   if (!platform) throw new InputError('Unknown agent channel.');
-  return {version,channel,files:Object.fromEntries(platform.files.map(file=>[file,read(platform,file).toString('base64')]))};
+  return {version,channel,files:Object.fromEntries(platform.files.map(file=>[file,(platform===windows && file==='Runner.ps1' ? Buffer.from(windowsRunner()) : read(platform,file)).toString('base64')]))};
 }
 
 function normalizeAddress(input) {
@@ -103,7 +124,7 @@ export function agentRuntime(channel, version) {
     return {version,channel,files:Object.fromEntries(['patchplan-runner.py','patchplan_inventory.py']
       .map(file=>[file,read(platform,file).toString('base64')]))};
   }
-  let runner = read(platform,'Runner.ps1').toString('utf8');
+  let runner = windowsRunner();
   for (const file of ['Transport.ps1','Inventory.ps1']) {
     runner = runner.replace(". (Join-Path $PSScriptRoot '"+file+"')",()=>read(platform,file).toString('utf8'));
   }

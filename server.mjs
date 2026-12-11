@@ -1,4 +1,5 @@
 import { timeZone } from './timezone.mjs';
+import { windowsInventory } from './windows-central.mjs';
 import { scanPackageEvidence } from './trivy-central.mjs';
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -8,7 +9,7 @@ import worker from './dist/server/index.js';
 import { scheduler, InputError } from './schedule.mjs';
 import { reports } from './reports.mjs';
 import { demoApi } from './demo.mjs';
-import { agentBootstrap, agentBundle, agentRuntime, goAgentBinary, goAgentManifest, downloadProxyContext, matchesHostAddress } from './agent-download.mjs';
+import { windowsAgentArtifact, agentBootstrap, agentBundle, agentRuntime, goAgentBinary, goAgentManifest, downloadProxyContext, matchesHostAddress } from './agent-download.mjs';
 import { security, securityMode } from './security.mjs';
 import { homeLogin } from './home-login.mjs';
 
@@ -54,36 +55,44 @@ if (agentOrigin && (!/^https?:\/\/(?:[a-z0-9.-]+|\[[a-f0-9:]+\])(?::\d+)?$/i.tes
 
 const downloadProxy = downloadProxyContext(process.env.PATCHPLAN_AGENT_TRUSTED_PROXIES);
 const schedule = scheduler(db,Date.now,{enterprise:access.enterprise,agentRelease:version,
-  autoUpdate:process.env.PATCHPLAN_AGENT_AUTO_UPDATE==='true',runtimeBundle:agentRuntime,goRuntimeBundle:goAgentManifest,centralTrivy:true});
-let trivyPending = false;
-async function scanNextTrivy() {
-  if (trivyPending) return;
-  const job = schedule.nextTrivy();
+  autoUpdate:process.env.PATCHPLAN_AGENT_AUTO_UPDATE==='true',runtimeBundle:agentRuntime,goRuntimeBundle:goAgentManifest,windowsRuntimeArtifact:windowsAgentArtifact,centralTrivy:true});
+const trivyPending = new Set();
+async function scanNextTrivy(platform) {
+  if (trivyPending.has(platform)) return;
+  const job = schedule.nextTrivy(platform);
   if (!job) return;
-  trivyPending = true;
+  trivyPending.add(platform);
+  const started=Date.now();
   try {
     let report;
+    let windows=false;
     try {
-      report = await scanPackageEvidence(JSON.parse(job.payload),
+      const evidence=JSON.parse(job.payload);
+      windows=evidence.platform==='windows';
+      report = windows ? windowsInventory(evidence) : await scanPackageEvidence(evidence,
         process.env.PATCHPLAN_TRIVY_BINARY || '/usr/local/bin/trivy',join(dataDirectory,'trivy'));
     } catch (error) {
       console.error('Trivy evidence processing failed:',error.message);
       report={status:'failed',total:0,findings:[],source:'central',packages:0,
-        reason:'Central Trivy could not process the collected package inventory.'};
+        platform:windows?'windows':undefined, reason:windows?'Windows application inventory could not be processed.':'Central Trivy could not process the collected package inventory.'};
     }
+    report.queueWaitMs=Math.max(0,started-job.evidenceReceived);
+    report.scanDurationMs=Date.now()-started;
     try { schedule.saveTrivy(job.host,job.id,report); }
     catch (error) {
       if (error.status===409) console.info('Trivy result discarded because its scan was cancelled or replaced.');
       else throw error;
     }
-  } finally { trivyPending = false; }
+  } finally { trivyPending.delete(platform); }
 }
 
 const reporting = reports(db,schedule.reportInventory,process.env,Date.now,{requireTls:access.enterprise});
 const sendDueReports = () => reporting.tick().catch(error=>console.error('Reporting:',error.message));
 const clock = setInterval(() => {
   sendDueReports();
-  scanNextTrivy().catch(error=>console.error('Trivy:',error.message));
+  for (const platform of ['linux','windows']) {
+    scanNextTrivy(platform).catch(error=>console.error('Central scan:',error.message));
+  }
   try { schedule.tick(); }
   catch (error) { console.error('Scheduler:', error.message); }
 }, 10_000);

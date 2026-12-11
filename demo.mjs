@@ -160,7 +160,7 @@ function seed(time) {
   }};
 }
 
-const routes=new Set(['/api/demo/vulnerabilities','/api/demo/agents','/api/demo/schedules','/api/demo/schedules/result','/api/demo/schedules/targets','/api/demo/inventory','/api/demo/overview','/api/demo/patches','/api/demo/patches/hosts','/api/demo/reports','/api/demo/reports/pdf']);
+const routes=new Set(['/api/demo/package-inventory','/api/demo/vulnerabilities','/api/demo/agents','/api/demo/schedules','/api/demo/schedules/result','/api/demo/schedules/targets','/api/demo/inventory','/api/demo/overview','/api/demo/patches','/api/demo/patches/hosts','/api/demo/reports','/api/demo/reports/pdf']);
 let sample, sampledAt=0;
 
 export function demoApi(path, method, params) {

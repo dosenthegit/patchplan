@@ -63,6 +63,7 @@ let hostRemovals = [], rebootRequired = new Set(), liveRollout = new Map();
 let securityInfo;
 let agentAutoUpdate = false;
 let contactCheckedAt = 0, rolloutFilter = '';
+let agentTargetRelease;
 let agentContacts = null, contactLoad = null, contactError = '';
 const channelName = { linux:'Linux', 'windows-update':'Windows Update', winget:'WinGet', trivy:'Trivy' };
 const agentViewStates = [...agents.slice(0,3), 'Awaiting first contact', 'Channel needs attention', 'Unknown'];
@@ -88,8 +89,9 @@ function refreshContacts(background = false) {
     try {
       const response = await fetch(demo?'/api/demo/agents':'/api/schedule/agents');
       if (!response.ok) throw new Error('Could not load agent contact information.');
-      const { runners, agentsAutoUpdate } = await response.json();
+      const { runners, agentsAutoUpdate, agentRelease } = await response.json();
       agentAutoUpdate = agentsAutoUpdate;
+      agentTargetRelease = agentRelease;
       const indexed = new Map();
       for (const runner of runners) {
         if (!indexed.has(runner.host)) indexed.set(runner.host, []);
@@ -215,6 +217,7 @@ function renderNav() {
     '<nav><div class="nav-caption">WORKSPACE</div>'+navigation.slice(0,3).map(links).join('')+
     '<a href="/patches">'+icon('box',19)+'Patch management</a>'+
     '<a href="/schedules">'+icon('clock',19)+'Scheduling</a>'+
+    '<a href="/package-inventory">'+icon('box',19)+'Package inventory</a>'+
     '<a href="/vulnerabilities">'+icon('shield',19)+'Vulnerabilities</a>'+
     '<div class="nav-caption lower">ADMINISTRATION</div>'+links(navigation[3])+'<a href="/reports">'+icon('clipboard',19)+'Reports</a>'+links(navigation[4])+'</nav>'+
     '<div class="sidebar-foot"><div class="side-mode"><span class="side-mode-icon">'+icon(demo?'flask':'shield',17)+'</span><div><strong>'+ (demo?'Demo mode':securityInfo?.mode==='home'?'Home mode':'Live inventory')+'</strong><small>'+(demo?'Sample hosts':securityInfo?.version?esc('v'+securityInfo.version+' · '+securityInfo.role):'Saved workspace')+'</small></div></div>'+
@@ -423,7 +426,7 @@ function agentView() {
     metrics(agentViewStates.map((a,i)=>[a,agentCounts[i],
       ['All expected channels contacted recently','No registered agent','Last contact exceeds the threshold','Registered agent has yet to connect','Expected channels have different contact states','Contact status unavailable'][i],
       ['activity','server','alert','clock','alert','info'][i],['green','amber','red','blue','amber','blue'][i],'agent-filter:'+i]))+
-    '<section class="panel inventory">'+panelTitle('Agent inventory',demo?'Demo mode displays sample agent reports.':'Versions are reported per agent channel. Automatic updates are '+(agentAutoUpdate?'enabled.':'disabled.'))+filterBar(d.hosts)+hostTable(getHosts())+'</section>';
+    '<section class="panel inventory">'+panelTitle('Agent inventory',demo?'Demo mode displays sample agent reports.':'Versions are reported per agent channel. Automatic updates are '+(agentAutoUpdate?'enabled.':'disabled.')+(agentTargetRelease?' Server release '+agentTargetRelease+'.':''))+filterBar(d.hosts)+hostTable(getHosts())+'</section>';
 }
 function agentRow(host) {
   const summary = contact(host);
@@ -433,7 +436,7 @@ function agentRow(host) {
   const [primaryChannel, secondaryChannel] = channelIds.map(channel=>{
     const runner = runners.find(entry=>entry.channel===channel);
     const status = channelContact(runner);
-    const updateStatus = runner && (runner.update_requested!=null ? 'Update queued' : runner.update_available ? 'Update available' : runner.migration_available ? 'Go migration available' : '');
+    const updateStatus = runner && (runner.update_requested!=null ? 'Update queued · waiting for an idle HTTPS poll' : runner.update_available ? 'Update available' : runner.migration_available ? 'Go migration available' : '');
     return '<div class="agent-channel"><b>'+esc(channelName[channel])+'</b>'+
       '<div class="agent-channel-status">'+tag(status.status)+'<div class="agent-channel-details">'+
       (runner ? '<small>'+esc(runner.agent_version || 'Version unreported')+
@@ -822,6 +825,7 @@ function hostForm(h) {
       return !h && !demo && isAlpineHost(record.os,record.osVersion) ? {alpineHost:record.id} : 'Host saved.';
     }, h?'<div class="host-footer-actions">'+hostDeleteControl(h)+
       (!demo && ['admin','operator'].includes(securityInfo?.role)?btn('Queue inventory scan','inventory-scan:'+h.id,'history'):'')+
+      (!demo && h.os==='Windows'?'<a class="button" href="/package-inventory?host='+encodeURIComponent(h.id)+'">Installed applications</a>':'')+
       ((!demo || sampleHostIds.has(h.id))?'<a class="button" href="/patches?host='+encodeURIComponent(h.id)+'">Open patch management</a>':'')+
       (!demo && ['admin','operator'].includes(securityInfo?.role) && rebootRequired.has(h.id)?
         '<a class="button reboot-warning" href="/schedules?reboot='+encodeURIComponent(h.id)+'">Restart host</a>':'')+'</div>':'');
@@ -1031,7 +1035,7 @@ async function agentInstallationGuide() {
     '<p class="muted">For HTTPS installations, download the bootstrap script and run it on the registered host. It retrieves the agent from Patchplan.</p>'+
     channels.map(channel=>'<section class="agent-install-section"><h3>'+esc(channelName[channel])+'</h3>'+
       enrollmentInstructions(channel,enterprise)+'</section>').join('')+
-    '<p class="muted">To upgrade a Windows agent while keeping its registration, use Install-Runner.ps1 from the release directory with the same channel and -Update. After installation, check Last contact on this page.</p></div>'+
+    '<p class="muted">To update an existing Windows agent without changing its registration, download a fresh channel-specific Get-PatchplanAgent.ps1 from this page and run it with the same channel and -Update. The script retrieves the authenticated runtime bundle from this Patchplan server. For WinGet system mode, add -WinGetSystem. Run Windows Update and WinGet system updates in an elevated PowerShell; run per-user WinGet as the installed Windows user. Afterward, check Last contact on this page.</p></div>'+
     '<footer><button type="button" class="button" data-action="close">Close</button></footer>';
   if (!dialog.open) dialog.showModal();
   else $('#dialog-title').focus();

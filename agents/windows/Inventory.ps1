@@ -64,7 +64,13 @@ function Get-WindowsUpdateInventory([hashtable]$Snapshot) {
             $Snapshot.repos += @{kind='WSUS';name='WSUS';address=(Get-InventoryOrigin $policy.WUServer);status='Set by policy'}
         }
         $Snapshot.repoState = 'ok'
-    } catch { $Snapshot.notes += 'Windows Update could not read update services.' }
+    } catch {
+        $Snapshot.notes += ('Windows Update could not read update services (HRESULT {0:X8}).' -f $_.Exception.HResult)
+        if (Get-Command Write-RunnerFailure -CommandType Function -ErrorAction SilentlyContinue) {
+            $script:runnerStage = 'inventory-windows-update-services'
+            Write-RunnerFailure $_
+        }
+    }
     $replacements = @{}
     try {
         $session = New-Object -ComObject Microsoft.Update.Session
@@ -92,7 +98,13 @@ function Get-WindowsUpdateInventory([hashtable]$Snapshot) {
         $Snapshot.total = $scan.Updates.Count
         $Snapshot.updateState = if ([int]$scan.ResultCode -eq 2) { 'ok' } else { 'partial' }
         if ($Snapshot.updateState -eq 'partial') { $Snapshot.notes += 'Windows Update reported partial results.' }
-    } catch { $Snapshot.notes += 'Windows Update could not search for updates.' }
+    } catch {
+        $Snapshot.notes += ('Windows Update could not search for updates (HRESULT {0:X8}).' -f $_.Exception.HResult)
+        if (Get-Command Write-RunnerFailure -CommandType Function -ErrorAction SilentlyContinue) {
+            $script:runnerStage = 'inventory-windows-update-available'
+            Write-RunnerFailure $_
+        }
+    }
     try {
         $session = New-Object -ComObject Microsoft.Update.Session
         $searcher = $session.CreateUpdateSearcher()
@@ -109,7 +121,13 @@ function Get-WindowsUpdateInventory([hashtable]$Snapshot) {
                 comparison=$(if ($latest) {'different'} else {'unknown'}) }
         })
         Save-InstalledPackages $Snapshot $installed $(if ([int]$scan.ResultCode -eq 2) {'ok'} else {'partial'})
-    } catch { $Snapshot.notes += 'Windows Update could not read installed updates.' }
+    } catch {
+        $Snapshot.notes += ('Windows Update could not read installed updates (HRESULT {0:X8}).' -f $_.Exception.HResult)
+        if (Get-Command Write-RunnerFailure -CommandType Function -ErrorAction SilentlyContinue) {
+            $script:runnerStage = 'inventory-windows-update-installed'
+            Write-RunnerFailure $_
+        }
+    }
 }
 
 function ConvertFrom-WinGetUpgradeTable([string]$Log) {

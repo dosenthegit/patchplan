@@ -54,6 +54,45 @@ function button(label, type, value, kind = 'subtle') {
   return '<button type="button" class="button '+kind+'" data-'+type+'="'+e(value)+'">'+e(label)+'</button>';
 }
 
+const scheduleFilters = document.createElement('div');
+scheduleFilters.className='filter-bar schedule-filters';
+scheduleFilters.innerHTML='<input name="q" type="search" aria-label="Search schedules" placeholder="Search schedules…">'+
+  [['status','All statuses',Object.entries(planStates).map(([key,[label]])=>[key,label])],
+   ['repeat','All recurrences',Object.entries(recurrence)],['action','All actions',Object.entries(actions)]]
+    .map(([name,label,rows])=>'<select name="'+name+'" aria-label="'+label+'">'+options([['',label],...rows],'')+'</select>').join('')+
+  '<button class="button" type="button">Clear filters</button><span role="status"></span>';
+$('#schedule-content').before(scheduleFilters);
+
+function selectedPlans() {
+  const values=Object.fromEntries([...scheduleFilters.querySelectorAll('input,select')].map(control=>[control.name,control.value.trim()]));
+  const search=values.q.toLowerCase();
+  const plans=info.plans.filter(plan=>
+    (!values.status || plan.status===values.status) &&
+    (!values.repeat || plan.repeat===values.repeat) &&
+    (!values.action || plan.action===values.action) &&
+    (!search || [plan.name,...plan.packages,...(plan.targetNames??[])].some(value=>String(value??'').toLowerCase().includes(search))));
+  const ids=new Set(plans.map(plan=>plan.id));
+  const filtered=Object.values(values).some(Boolean);
+  return {plans,runs:filtered?info.runs.filter(run=>ids.has(run.plan_id)):info.runs,filtered};
+}
+
+function applyScheduleFilters() {
+  if (!info) return;
+  const {runs}=selectedPlans();
+  const detail=$('#run-results');
+  if (currentRun && !runs.some(run=>run.id===currentRun)) {
+    currentRun='';
+    resultRequest++;
+  }
+  render();
+  if (currentRun && detail) $('#run-results').replaceWith(detail);
+}
+scheduleFilters.addEventListener('input',applyScheduleFilters);
+scheduleFilters.querySelector('button').onclick=()=>{
+  for (const control of scheduleFilters.querySelectorAll('input,select')) control.value='';
+  applyScheduleFilters();
+};
+
 let scheduleRefresh = 0;
 async function refresh(background = false) {
   const sequence = ++scheduleRefresh;
@@ -61,20 +100,24 @@ async function refresh(background = false) {
   if (sequence!==scheduleRefresh || background && !canRefreshInBackground()) return;
   info = data;
   $('#create').hidden=!info.canSchedule;
+  $('#clear-completed').hidden=!info.canSchedule;
   hostsById = new Map(info.inventory.map(host=>[host.id,host]));
   registeredChannels = new Map();
   for (const runner of info.runners) {
     if (!registeredChannels.has(runner.host)) registeredChannels.set(runner.host,new Map());
     registeredChannels.get(runner.host).set(runner.channel,runner);
   }
-  const previousResults = background && $('#run-results');
+  if (currentRun && !selectedPlans().runs.some(run=>run.id===currentRun)) { currentRun=''; resultRequest++; }
+  const previousResults = background && currentRun && $('#run-results');
   render();
   if (previousResults) $('#run-results').replaceWith(previousResults);
   if (currentRun) await results(currentRun,resultPage,background);
 }
 function render() {
   const out = $('#schedule-content');
-  const plans = info.plans.map(p=>{
+  const selection=selectedPlans();
+  scheduleFilters.querySelector('[role="status"]').textContent=selection.plans.length+' of '+info.plans.length+' schedules';
+  const plans = selection.plans.map(p=>{
     const status = tag(...planStates[p.status]);
     const cancellable = !p.cancelled && (p.next_due || p.waiting);
     const controls = !info.canSchedule?'':button('Edit','edit',p.id)+(cancellable?button('Cancel','cancel',p.id):'')+button('Delete','delete',p.id);
@@ -82,16 +125,16 @@ function render() {
       '</td><td>'+button(hostsLabel(p.targetCount),'targets',p.id)+'</td><td>'+e(recurrence[p.repeat])+'</td><td>'+time(p.next_due)+'</td><td>'+p.window_minutes+' min · '+p.parallel+' concurrent · '+(p.host_delay_minutes||0)+' min between hosts</td><td>'+status+
       '</td><td><div class="actions">'+controls+'</div></td></tr>';
   }).join('');
-  const runs = info.runs.map(r=>{
+  const runs = selection.runs.map(r=>{
     const state = r.gateState==='paused'?'paused':r.gateState==='pending'?'pilot':r.running?'running':r.waiting?'waiting':r.cancelled===r.total?'cancelled':r.issues?'issues':'finished';
     return '<tr><td><b>'+e(r.name)+'</b><small>'+e(actions[r.action])+(r.pilotCount?' · Pilot verification required':'')+(r.hostDelayMinutes?' · '+r.hostDelayMinutes+' min between host starts':'')+'</small></td><td>'+time(r.due)+'</td><td>'+time(r.deadline)+
     '</td><td>'+r.done+' / '+r.total+'</td><td>'+r.waiting+'</td><td>'+r.running+'</td><td>'+r.issues+
     '</td><td>'+tag(...planStates[state])+'</td><td>'+button('View host results','run',r.id)+'</td></tr>';
   }).join('');
   out.innerHTML = panel('Schedules','Start times use '+timeZone+'. Fixed lists are saved at creation. Dynamic groups resolve at each run.',
-    plans?table(['Job','Package / KB','Hosts','Recurrence','Next start','Start window / limit','Status',''],plans):empty('Create a schedule for patching or restarting hosts.'),false)+
+    plans?table(['Job','Package / KB','Hosts','Recurrence','Next start','Start window / limit','Status',''],plans):empty(selection.filtered?'No schedules match the filters.':'Create a schedule for patching or restarting hosts.'),false)+
     panel('Run history','The latest 80 runs with results and installed packages for each host.',
-    runs?table(['Job','Start time','Latest start','Successful','Waiting','Running','Issues','Status',''],runs):empty('No runs yet.'))+
+    runs?table(['Job','Start time','Latest start','Successful','Waiting','Running','Issues','Status',''],runs):empty(selection.filtered?'No runs for the selected schedules.':'No runs yet.'))+
     '<div id="run-results"></div>';
 }
 
@@ -271,6 +314,15 @@ $('#schedule-content').addEventListener('submit',event=>{
   results(currentRun,0).catch(error=>notify(error.message));
 });
 $('#refresh').addEventListener('click',()=>refresh().catch(error=>notify(error.message)));
+$('#clear-completed').addEventListener('click',()=>{
+  open('Clear completed one-time schedules?', 'Completed one-time schedules will be removed from the list. Run history is kept.',
+    '', 'Clear schedules', async()=>{
+      const {removed}=await api('/clear-completed',{});
+      dialog.close();
+      await refresh();
+      notify(removed ? 'Schedules cleared: '+removed : 'No completed one-time schedules to clear.');
+    });
+});
 $('#create').addEventListener('click',()=>planForm());
 dialog.addEventListener('input',event=>{if(event.target.id==='schedule-search') buildPicker();});
 dialog.addEventListener('change',event=>{

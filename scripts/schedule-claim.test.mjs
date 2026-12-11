@@ -841,25 +841,25 @@ test('Trivy scans can be cancelled and retried after agent or scanner interrupti
   poll({trivyEvidence:true});
   const first=poll({trivy:{action:'claim'}}).id;
   assert.ok(first);
-  assert.equal(details().hosts[0].running,true);
+  assert.equal(details().hosts.find(host=>host.id==='linux').running,true);
 
   f.api('schedule/vulnerabilities',{host:'linux',action:'cancel'});
-  assert.equal(details().hosts[0].queued,false);
-  assert.equal(details().hosts[0].running,false);
+  assert.equal(details().hosts.find(host=>host.id==='linux').queued,false);
+  assert.equal(details().hosts.find(host=>host.id==='linux').running,false);
   assert.throws(()=>poll({trivy:{action:'evidence',id:first,evidence:'bad'}}),/expired/);
 
   f.api('schedule/vulnerabilities',{host:'linux',action:'retry'});
-  assert.equal(details().hosts[0].queued,true);
+  assert.equal(details().hosts.find(host=>host.id==='linux').queued,true);
   poll({trivyEvidence:true});
   const second=poll({trivy:{action:'claim'}}).id;
   assert.ok(second);
   assert.notEqual(second,first);
   f.schedule.saveTrivy('linux',second,{status:'failed',total:0,findings:[],source:'central',reason:'temporary failure'});
-  assert.equal(details().hosts[0].status,'failed');
-  assert.equal(details().hosts[0].queued,false);
+  assert.equal(details().hosts.find(host=>host.id==='linux').status,'failed');
+  assert.equal(details().hosts.find(host=>host.id==='linux').queued,false);
 
   f.api('schedule/vulnerabilities',{host:'linux',action:'retry'});
-  assert.equal(details().hosts[0].queued,true);
+  assert.equal(details().hosts.find(host=>host.id==='linux').queued,true);
   assert.equal(details().report.status,'failed');
 });
 
@@ -1150,4 +1150,133 @@ test('host start delay applies to every scheduled rollout',t=>{
   assert.equal(f.poll(two),null);
   f.advance(10*minute);
   assert.ok(f.poll(two));
+});
+
+test('Windows Update agent can submit central evidence for a manually queued Windows scan', t=>{
+  const f=setup(t,{centralTrivy:true});
+  const update=f.register('one','windows-update'), winget=f.register('one','winget');
+  f.inventory(update);
+  f.api('runner/poll',{trivyEvidence:true},update);
+  f.api('schedule/vulnerabilities',{host:'one',action:'scan'});
+  assert.throws(()=>f.api('runner/poll',{trivy:{action:'claim'}},winget));
+  const {id}=f.api('runner/poll',{trivy:{action:'claim'}},update);
+  assert.ok(id);
+  const evidence={platform:'windows',product:'Professional',build:'26100.25',apps:[]};
+  f.api('runner/poll',{trivy:{action:'evidence',id,evidence}},update);
+  assert.deepEqual(JSON.parse(f.schedule.nextTrivy().payload),evidence);
+  f.schedule.saveTrivy('one',id,{platform:'windows',source:'central',status:'partial',total:0,uniqueCves:0,findings:[],
+    scopeCounts:{'windows-os':0,'third-party':0}});
+  const report=f.api('schedule/vulnerabilities',null,null,{host:'one'}).report;
+  assert.equal(report.platform,'windows');
+  assert.deepEqual(report.applications,[]);
+  assert.equal(report.scopeCounts,undefined);
+});
+
+test('a Windows readiness probe cannot claim maintenance or publish a new agent version', t=>{
+  const f=setup(t,{agentRelease:'2.0.101'});
+  const token=f.register('one','windows-update');
+  const request={windowsRuntimeProbe:true,agentVersion:'2.0.101',reserveJob:true};
+  const probe=(secure,credential=token)=>f.schedule.api('/api/runner/poll','POST',request,'Bearer '+credential,
+    new URLSearchParams(),'',secure);
+  f.plan('reboot');
+  f.advance(minute);
+  assert.throws(()=>probe(false),/over HTTPS/);
+  assert.throws(()=>probe(true,'a'.repeat(64)),/Invalid agent credentials/);
+  assert.deepEqual(probe(true),{ok:true});
+  const runner=f.db.prepare('SELECT agent_version FROM schedule_runner WHERE host=?').get('one');
+  assert.notEqual(runner.agent_version,'2.0.101');
+  assert.equal(f.poll(token).action,'reboot');
+});
+
+test('2.0.98 Windows Update and WinGet agents are offered the queued 2.0.101 runtime over HTTPS',t=>{
+  const f=setup(t,{agentRelease:'2.0.101'});
+  for (const channel of ['windows-update','winget']) {
+    const token=f.register('one',channel);
+    const poll=(body,secure=true)=>f.schedule.api('/api/runner/poll','POST',
+      {agentVersion:'2.0.98',...body},'Bearer '+token,new URLSearchParams(),'',secure);
+    poll({reserveJob:true});
+    const agents=f.api('schedule/agents');
+    assert.equal(agents.agentRelease,'2.0.101');
+    assert.equal(agents.runners.find(r=>r.channel===channel).update_available,true);
+    f.api('schedule/agent-update',{host:'one',channel});
+    assert.equal(poll({checkAgentUpdate:true},false).update,null);
+    assert.equal(poll({reserveJob:true}).agentUpdateAvailable,true);
+    const {update}=poll({checkAgentUpdate:true});
+    assert.equal(update.channel,channel);
+    assert.equal(update.version,'2.0.101');
+    assert.ok(update.files['Runner.ps1']);
+    assert.ok(Buffer.byteLength(JSON.stringify({update})) < 2000000);
+  }
+});
+
+test('a queued journal recovery update preserves an unknown job and refuses a running job', t=>{
+  const f=setup(t,{agentRelease:'2.0.109',autoUpdate:true}), token=f.register('one','windows-update');
+  const check=(journalRecovery,secure=true)=>f.schedule.api('/api/runner/poll','POST',
+    {agentVersion:'2.0.106',checkAgentUpdate:true,journalRecovery},'Bearer '+token,new URLSearchParams(),'',secure);
+  check(false);
+  f.plan('reboot'); f.advance(minute);
+  const job=f.poll(token);
+  assert.equal(f.claim(token,job),true);
+  f.api('schedule/agent-update',{host:'one',channel:'windows-update'});
+  assert.equal(check(true).update,null);
+  f.api('runner/report',{id:job.id,state:'unknown',message:'Interrupted'},token);
+  assert.equal(check(false).update,null);
+  assert.equal(check(true,false).update,null);
+  assert.equal(check(true).update.version,'2.0.109');
+  assert.equal(f.results(job.id)[0].state,'unknown');
+});
+
+test('Windows inventory endpoints omit obsolete vulnerability findings',t=>{
+  const f=setup(t,{centralTrivy:true}), token=f.register('one','windows-update');
+  f.inventory(token);
+  f.api('runner/poll',{trivyEvidence:true},token);
+  f.api('schedule/vulnerabilities',{host:'one',action:'scan'});
+  const {id}=f.api('runner/poll',{trivy:{action:'claim'}},token);
+  const evidence={platform:'windows',product:'Professional',build:'26100.25',apps:[]};
+  f.api('runner/poll',{trivy:{action:'evidence',id,evidence}},token);
+  assert.equal(f.schedule.nextTrivy('linux'),undefined);
+  assert.equal(f.schedule.nextTrivy('windows').id,id);
+  const findings=Array.from({length:1501},(_,i)=>({id:'CVE-2000-'+(10000+i),package:'Windows',
+    installed:'26100.25',scope:'windows-os'}));
+  f.schedule.saveTrivy('one',id,{platform:'windows',source:'central',status:'partial',total:findings.length,
+    findings,queueWaitMs:2000,scanDurationMs:500});
+  const preview=f.api('schedule/vulnerabilities',null,null,{host:'one'}).report;
+  assert.equal(preview.findings,undefined);
+  const full=f.api('schedule/vulnerabilities',null,null,{host:'one',full:'1'}).report;
+  assert.deepEqual(full,preview);
+});
+
+test('blocked Windows journals report contact without claiming or releasing maintenance', t=>{
+  const f=setup(t), token=f.register('one','windows-update');
+  f.inventory(token);
+  f.plan('reboot');
+  f.advance(minute);
+  assert.deepEqual(f.api('runner/poll',{windowsJournalBlocked:'conflict',reserveJob:true},token),{ok:true});
+  const runner=f.db.prepare('SELECT last_seen FROM schedule_runner WHERE host=? AND channel=?').get('one','windows-update');
+  assert.equal(runner.last_seen,f.time());
+  const job=f.poll(token);
+  assert.ok(job);
+  assert.equal(f.claim(token,job),true);
+  assert.deepEqual(f.api('runner/poll',{windowsJournalBlocked:'unreadable'},token),{ok:true});
+  assert.equal(f.results(job.id)[0].state,'running');
+});
+
+test('package inventory filters Linux packages and offers without exposing host-local Windows software',t=>{
+  const f=setup(t);
+  f.db.exec(`UPDATE rollout_workspace SET payload=json_set(payload,'$.hosts[0].os','Linux')`);
+  const token=f.register('one','linux');
+  f.inventory(token,{system:{os:'Ubuntu 24.04'},repoState:'ok',updateState:'ok',repos:[],
+    updates:[{name:'curl (amd64)',id:'curl',current:'1',candidate:'2',security:true}],
+    installedPackages:{state:'ok',rows:[{name:'curl:amd64',installed:'1',latest:'2',comparison:'different'},
+      {name:'bash',installed:'5',latest:'5',comparison:'current'}]}});
+  const report={platform:'windows',status:'completed',applications:[{name:'Editor',publisher:'Vendor',installed:'4'}],
+    localApplications:[{name:'Secret',scope:'user',installed:'8'}]};
+  f.db.prepare('INSERT INTO trivy_scan(host,received,result) VALUES(?,?,?)').run('two',20,JSON.stringify(report));
+  const rows=params=>f.api('schedule/package-inventory',null,null,params).rows;
+  assert.equal(rows({}).length,3);
+  assert.deepEqual(rows({security:'1',distribution:'Ubuntu',site:'QA',q:'CURL'}).map(r=>[r.name,r.state,r.latest]),[['curl:amd64','offered','2']]);
+  assert.equal(rows({os:'Windows',q:'Vendor'}).length,1);
+  assert.equal(rows({scope:'user'}).length,0);
+  assert.equal(rows({host:'two',scope:'user'}).length,0);
+  assert.equal(rows({identity:'bash',scope:'linux'})[0].installed,'5');
 });
