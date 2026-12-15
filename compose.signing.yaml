@@ -1,0 +1,11 @@
+services:
+  workspace:
+    environment:
+      PATCHPLAN_SIGNING_POLICY_FILE: /run/patchplan/signing.json
+    volumes:
+      - type: bind
+        source: ${PATCHPLAN_SIGNING_PUBLIC_POLICY:?Set the path to the public signing policy}
+        target: /run/patchplan/signing.json
+        read_only: true
+        bind:
+          create_host_path: false

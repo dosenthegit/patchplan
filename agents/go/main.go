@@ -7,6 +7,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/hex"
 	"crypto/tls"
@@ -34,7 +35,7 @@ import (
 
 // Keep this aligned with the application version until Go runtime releases are
 // published independently by the server.
-var version = "2.0.152"
+var version = "2.0.158"
 
 var (
 	configPath = "/etc/patchplan-agent/runner.json"
@@ -327,7 +328,7 @@ func agentChildEnvironment() []string {
 
 func (a *agent) updateRuntime(manifest map[string]json.RawMessage) error {
 	if !strings.HasPrefix(strings.ToLower(a.cfg.URL),"https://") { return errors.New("Go runtime updates require HTTPS") }
-	var offered struct { Version string `json:"version"`; Channel string `json:"channel"`; Runtime string `json:"runtime"`; Architecture string `json:"architecture"`; SHA256 string `json:"sha256"` }
+	var offered struct { Proof releaseProof; Version string `json:"version"`; Channel string `json:"channel"`; Runtime string `json:"runtime"`; Architecture string `json:"architecture"`; SHA256 string `json:"sha256"` }
 	updateJSON,ok:=manifest["update"]; if !ok||json.Unmarshal(updateJSON,&offered)!=nil { return errors.New("server returned invalid Go agent update metadata") }
 	if offered.Channel!="linux"||offered.Runtime!="go"||offered.Architecture!=runtime.GOARCH||!versionIsNewer(offered.Version,version)||!regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(offered.SHA256) {
 		return errors.New("server returned incompatible Go agent update metadata")
@@ -337,7 +338,17 @@ func (a *agent) updateRuntime(manifest map[string]json.RawMessage) error {
 	dirInfo,err:=os.Stat(filepath.Dir(path)); if err!=nil||!dirInfo.IsDir()||dirInfo.Mode().Perm()&0022!=0||dirInfo.Sys().(*syscall.Stat_t).Uid!=0 { return errors.New("Go runtime directory must be owned by root and not writable by group or others") }
 	raw,headerHash,err:=a.downloadGoBinary(offered.Architecture); if err!=nil { return err }
 	hash:=sha256.Sum256(raw); actual:=hex.EncodeToString(hash[:]); if actual!=offered.SHA256||headerHash!=offered.SHA256 { return errors.New("Go agent checksum verification failed") }
-	var staged map[string]bool
+	policy,err:=readSigningPolicy();if err!=nil{return err}
+ if policy.Mode!="disabled"{
+  now:=time.Now().Unix()
+  if err=policy.verify(offered.Proof,offered.Version,runtime.GOARCH,actual,now);err!=nil{
+   if policy.denied(actual)||policy.Mode=="enforced"||policy.Mode=="transition"&&now>=policy.Deadline{return err}
+   fmt.Fprintln(os.Stderr,"Patchplan signing audit:",err)
+  }
+  current,readErr:=os.ReadFile(path);if readErr!=nil{return readErr}
+  if policy.denied(fmt.Sprintf("%x",sha256.Sum256(current))){return errors.New("rollback target is revoked; manual recovery required")}
+ }
+ var staged map[string]bool
 	if err=a.request(context.Background(),"go-stage",map[string]string{"architecture":offered.Architecture,"version":offered.Version,"sha256":actual},&staged); err!=nil { return err }
 	if !staged["ok"] { return errors.New("server did not approve the downloaded Go artifact") }
 	stage:=path+".new"; backup:=path+".previous"; _=os.Remove(stage)
@@ -347,11 +358,11 @@ func (a *agent) updateRuntime(manifest map[string]json.RawMessage) error {
 	ctx,cancel:=context.WithTimeout(context.Background(),60*time.Second); defer cancel()
 	check:=exec.CommandContext(ctx,stage,"--version"); output,err:=check.Output(); if err!=nil||strings.TrimSpace(string(output))!="Patchplan Go agent "+offered.Version { _=os.Remove(stage); return errors.New("staged Go agent failed its version self-check") }
 	_ = os.Remove(backup)
-	if err=os.Rename(path,backup); err!=nil { _=os.Remove(stage); return err }
-	if err=os.Rename(stage,path); err!=nil { _=os.Rename(backup,path); return err }
-	directory,err:=os.Open(filepath.Dir(path)); if err==nil { err=directory.Sync(); _=directory.Close() }; if err!=nil { _=os.Remove(path); _=os.Rename(backup,path); return err }
+	if err=os.Link(path,backup); err!=nil { _=os.Remove(stage); return err }
+	if err=os.Rename(stage,path); err!=nil { _=os.Remove(backup); return err }
+	directory,err:=os.Open(filepath.Dir(path)); if err==nil { err=directory.Sync(); _=directory.Close() }; if err!=nil { _=os.Rename(backup,path); return err }
 	check=exec.CommandContext(ctx,path,"--check-in"); check.Dir="/"; check.Env=agentChildEnvironment()
-	if output,err=check.CombinedOutput(); err!=nil { _=os.Remove(path); if restoreErr:=os.Rename(backup,path); restoreErr!=nil { return fmt.Errorf("new Go agent check-in failed (%s), and rollback failed: %w",safeError(errors.New(strings.TrimSpace(string(output)))),restoreErr) }; if directory,openErr:=os.Open(filepath.Dir(path)); openErr==nil { _=directory.Sync(); _=directory.Close() }; return fmt.Errorf("new Go agent check-in failed; previous agent restored: %s",safeError(errors.New(strings.TrimSpace(string(output))))) }
+	if output,err=check.CombinedOutput(); err!=nil { if restoreErr:=os.Rename(backup,path); restoreErr!=nil { return fmt.Errorf("new Go agent check-in failed (%s), and rollback failed: %w",safeError(errors.New(strings.TrimSpace(string(output)))),restoreErr) }; if directory,openErr:=os.Open(filepath.Dir(path)); openErr==nil { _=directory.Sync(); _=directory.Close() }; return fmt.Errorf("new Go agent check-in failed; previous agent restored: %s",safeError(errors.New(strings.TrimSpace(string(output))))) }
 	return nil
 }
 
@@ -382,7 +393,8 @@ func (a *agent) work() error {
 	}
 	var updateReply map[string]json.RawMessage
 	updateCheck:=map[string]any{"agentRuntime":"go","agentVersion":version,"architecture":runtime.GOARCH,"checkAgentUpdate":true}
-	if resumeErr!=nil { updateCheck["journalRecovery"]=true }
+	if p,e:=readSigningPolicy();e==nil{updateCheck["signingMode"]=p.Mode}else{updateCheck["signingMode"]="invalid"}
+ if resumeErr!=nil { updateCheck["journalRecovery"]=true }
 	if err:=a.request(context.Background(),"poll",updateCheck,&updateReply); err!=nil {
 		if resumeErr!=nil { return errors.Join(resumeErr,err) }; return err
 	}
@@ -1351,3 +1363,41 @@ func bootChanged(previous, current string) bool {
 }
 
 func bootID() string { b,_:=os.ReadFile("/proc/sys/kernel/random/boot_id"); return strings.TrimSpace(string(b)) }
+
+// Installed separately by configuration management, never by the polling API.
+type signingPolicy struct {
+ Mode string
+ Profile string
+ Keys []string
+ Deny []string
+ Deadline int64
+}
+type releaseProof struct { Manifest string; Signature string }
+
+func readSigningPolicy() (signingPolicy,error) {
+ var p signingPolicy
+ const file="/etc/patchplan-agent/signing.json"
+ info,err:=os.Lstat(file)
+ if os.IsNotExist(err){return signingPolicy{Mode:"disabled"},nil}
+ if err!=nil || !info.Mode().IsRegular() || info.Size()>16384 || info.Mode().Perm()&0022!=0 || info.Sys().(*syscall.Stat_t).Uid!=0 {return p,errors.New("unsafe signing policy")}
+ raw,err:=os.ReadFile(file)
+ if err!=nil||json.Unmarshal(raw,&p)!=nil||!regexp.MustCompile("^[a-zA-Z0-9_-]{1,48}$").MatchString(p.Profile)||len(p.Keys)==0{return p,errors.New("invalid signing policy")}
+ switch p.Mode {case "audit","transition","enforced": default:return p,errors.New("unknown signing mode")}
+ return p,nil
+}
+func (p signingPolicy) denied(hash string)bool{
+ for _,v:=range p.Deny{if strings.EqualFold(hash,v){return true}}
+ return false
+}
+func (p signingPolicy) verify(proof releaseProof,release,arch,hash string,now int64) error {
+ if p.denied(hash){return errors.New("revoked agent digest")}
+ sig,err:=base64.StdEncoding.DecodeString(proof.Signature)
+ valid:=false
+ for _,s:=range p.Keys{
+  k,e:=base64.StdEncoding.DecodeString(s)
+  if e==nil && err==nil && len(k)==ed25519.PublicKeySize && ed25519.Verify(k,[]byte(proof.Manifest),sig){valid=true;break}
+ }
+ var m struct{Schema,Profile,Version,Target string; Expires,Issued int64; Files map[string]string}
+ if !valid||json.Unmarshal([]byte(proof.Manifest),&m)!=nil||m.Schema!="patchplan-release-v1"||m.Profile!=p.Profile||m.Version!=release||m.Target!="linux-"+arch||m.Issued>now+300||m.Expires<=now||m.Expires<=m.Issued||m.Files["patchplan-agent-linux-"+arch]!=hash{return errors.New("untrusted or expired agent release")}
+ return nil
+}

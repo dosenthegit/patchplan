@@ -51,7 +51,7 @@ function packageSelection(action, input) {
   return selected;
 }
 
-export function scheduler(db, clock = Date.now, {enterprise = false, agentRelease, autoUpdate = false, runtimeBundle, goRuntimeBundle, windowsRuntimeArtifact, centralTrivy = false} = {}) {
+export function scheduler(db, clock = Date.now, {enterprise = false, agentRelease, autoUpdate = false, runtimeBundle, goRuntimeBundle, windowsRuntimeArtifact, signing, centralTrivy = false} = {}) {
   db.exec('PRAGMA foreign_keys=ON;');
   db.exec(readFileSync(new URL('./drizzle/0001_scheduler.sql', import.meta.url), 'utf8'));
   const query = sql => db.prepare(sql);
@@ -887,8 +887,8 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
         requireValue(typeof goRuntimeBundle==='function' && typeof body.architecture==='string' &&
           ['amd64','arm64'].includes(body.architecture) && body.version===agentRelease && /^[a-f0-9]{64}$/.test(body.sha256 ?? ''),
           'Go agent staging metadata is invalid.');
-        const expected=goRuntimeBundle(body.architecture,agentRelease);
-        requireValue(expected.sha256===body.sha256,'Go agent artifact does not match the published image.',409);
+        const expected=goRuntimeBundle(body.architecture,agentRelease,runner.host);
+        requireValue(expected?.sha256===body.sha256,'Go agent artifact does not match the published image.',409);
         return {ok:true};
       }
       if (path.endsWith('/poll') && body.windowsRuntimeArtifact!==undefined) {
@@ -897,7 +897,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
           'The Windows runtime download requires a registered Windows channel over HTTPS.',403);
         requireValue(typeof windowsRuntimeArtifact==='function' && /^[a-f0-9]{64}$/.test(body.windowsRuntimeArtifact),
           'Invalid Windows runtime manifest.');
-        return windowsRuntimeArtifact(body.windowsRuntimeArtifact);
+        return windowsRuntimeArtifact(body.windowsRuntimeArtifact,runner.host);
       }
       if (path.endsWith('/poll') && body.windowsJournalBlocked!==undefined) {
         requireValue(windows.includes(runner.channel) && ['unreadable','conflict'].includes(body.windowsJournalBlocked),
@@ -943,6 +943,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
         runner.agent_runtime=body.agentRuntime;
       }
       if (path.endsWith('/poll') && typeof body.agentVersion==='string' && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(body.agentVersion)) {
+        if(body.signingMode)signing?.record(runner.host,runner.channel,body.signingMode);
         const outdated = newerRelease(body.agentVersion);
         const keepMigrationRequest=runner.channel==='linux' && runner.agent_runtime==='python' && typeof goRuntimeBundle==='function';
         query(`UPDATE schedule_runner SET agent_version=?,last_seen=?,
@@ -961,21 +962,21 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
             const architecture=body.architecture;
             requireValue(runner.channel==='linux' && ['amd64','arm64'].includes(architecture) && typeof goRuntimeBundle==='function',
               'No Go runtime update is available for this host.');
-            return {update:goRuntimeBundle(architecture,agentRelease)};
+            return {update:goRuntimeBundle(architecture,agentRelease,runner.host)};
           }
-          return {update:runtimeBundle(runner.channel,agentRelease)};
+          return {update:runtimeBundle(runner.channel,agentRelease,runner.host)};
         }
       }
       if (body.checkAgentUpdate===true) throw new InputError('Invalid agent version.');
       if (path.endsWith('/report')) return report(runner,body,now);
       const reply = poll(runner,now,body);
-      const migrationAllowed=secure && body.agentVersion===agentRelease && body.agentMigrationBridge===true && body.agentRuntime==='python' &&
+      const migrationAllowed=(!signing?.strict(runner.host) || body.signedMigration===true) && secure && body.agentVersion===agentRelease && body.agentMigrationBridge===true && body.agentRuntime==='python' &&
         runner.channel==='linux' && hosts().some(host=>host.id===runner.host&&host.os==='Linux') &&
         typeof body.agentVersion==='string' && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(body.agentVersion) &&
         ['amd64','arm64'].includes(body.architecture) && typeof goRuntimeBundle==='function' &&
         (autoUpdate || runner.update_requested!=null) && !reply.job && !reply.removal && !reply.inventoryDue &&
         !removing(runner.host) && !blocking(runner.host);
-      if (migrationAllowed) reply.goMigration=goRuntimeBundle(body.architecture,agentRelease);
+      if (migrationAllowed) reply.goMigration=goRuntimeBundle(body.architecture,agentRelease,runner.host);
       const scanCapability = centralTrivy ? body.trivyEvidence : body.trivyAvailable;
       if ((runner.channel==='linux' || centralTrivy && runner.channel==='windows-update') && typeof scanCapability==='boolean' && !reply.removal && !body.claim) {
         trivy.contact(runner.host,scanCapability,now);

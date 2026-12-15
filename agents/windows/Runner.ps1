@@ -2,7 +2,7 @@ param([Parameter(Mandatory)][string]$Config, [switch]$InventoryOnly,
     [ValidateSet('claim','report','execute','boot','reboot')][string]$GoWorker, [switch]$UpgradeProbe, [switch]$InventoryJson)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
-$agentVersion = '2.0.152'
+$agentVersion = '2.0.158'
 $script:runnerLog = $null
 $script:runnerStage = 'startup'
 $script:inventoryHash = ''
@@ -56,11 +56,39 @@ function Invoke-JobApi([string]$Operation, [hashtable]$Payload) {
     return $result
 }
 
+# The machine administrator provisions this policy separately from Patchplan.
+function Get-ReleasePolicy {
+    $key = 'HKLM:\SOFTWARE\Patchplan\Signing'
+    if (-not (Test-Path -LiteralPath $key -ErrorAction Stop)) { return @{Mode='disabled';Strict=$false} }
+    $p = Get-ItemProperty -LiteralPath $key -ErrorAction Stop
+    if ($p.Mode -notin 'audit','transition','enforced' -or -not $p.Publishers) { throw 'Invalid local signing policy.' }
+    $strict = $p.Mode -eq 'enforced' -or ($p.Mode -eq 'transition' -and [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge [long]$p.Deadline)
+    return @{Mode=$p.Mode.ToLowerInvariant();Strict=$strict;Publishers=@($p.Publishers);Approved=@($p.Approved)}
+}
+function Assert-ReleaseFile([string]$Path, [switch]$Runner) {
+    $policy = Get-ReleasePolicy
+    if ($policy.Mode -eq 'disabled') { return }
+    $result = Get-AuthenticodeSignature -LiteralPath $Path
+    $valid = $result.Status -eq 'Valid' -and $result.TimeStamperCertificate
+    if ($valid) {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $pin = [BitConverter]::ToString($sha.ComputeHash($result.SignerCertificate.RawData)).Replace('-','') }
+        finally { $sha.Dispose() }
+        $valid = $policy.Publishers -contains $pin
+    }
+    if ($Runner -and $valid) { $valid = $policy.Approved -contains (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
+    if (-not $valid) {
+        Write-RunnerLog 'signing-warning' @{mode=$policy.Mode;status=[string]$result.Status}
+        if ($policy.Strict -or $result.Status -ne 'NotSigned') { throw 'Unapproved agent release.' }
+    }
+}
+
 function Update-AgentRuntime([switch]$JournalRecovery) {
-    if ($uri.Scheme -ne 'https' -or (Get-ExecutionPolicy) -notin 'RemoteSigned','Unrestricted','Bypass') { return $false }
+    $localPolicy = Get-ReleasePolicy
+    if ($uri.Scheme -ne 'https' -or (Get-ExecutionPolicy) -notin 'RemoteSigned','Unrestricted','Bypass','AllSigned') { return $false }
     if ($PSCommandPath -ne (Join-Path $directory 'Runner.ps1') -or
         (Get-Item -LiteralPath $directory).Attributes -band [IO.FileAttributes]::ReparsePoint -or
-        (Get-AuthenticodeSignature -LiteralPath $PSCommandPath).Status -ne 'NotSigned') { return $false }
+        ($localPolicy.Mode -eq 'disabled' -and ((Get-ExecutionPolicy) -eq 'AllSigned' -or (Get-AuthenticodeSignature -LiteralPath $PSCommandPath).Status -ne 'NotSigned'))) { return $false }
     $reply = Invoke-JobApi 'poll' @{agentVersion=$agentVersion;checkAgentUpdate=$true;journalRecovery=[bool]$JournalRecovery}
     if (-not $reply.update) { return $false }
     $release = $reply.update
@@ -76,6 +104,8 @@ function Update-AgentRuntime([switch]$JournalRecovery) {
     $previous = $PSCommandPath + '.rollback'
     try {
         [IO.File]::WriteAllBytes($stage,$bytes)
+        Assert-ReleaseFile $stage -Runner
+        if ($localPolicy.Strict) { Assert-ReleaseFile $PSCommandPath -Runner }
         $probe = Invoke-RunnerProbe $stage
         if ($probe -ne ('ready:' + $release.version)) {
             throw 'The downloaded agent failed its readiness check. The installed agent is still active.'
@@ -129,7 +159,7 @@ function Remove-LocalAgent([string]$RequestId) {
         $phase = 'remove agent files'
         $lock.Dispose()
         $names = 'Launch-Agent.js','Launch-Agent.js.new','Runner.ps1','Inventory.ps1','Transport.ps1','Transport.ps1.new','runner.log','runner.log.1','runner.lock','pending.json','pending.json.tmp',
-            'Runner.ps1.new','Runner.ps1.previous','Runner.ps1.rollback','Inventory.ps1.new','runner.json.new','patchplan-windows-inventory.exe','patchplan-windows-inventory.exe.new','pending-go.json','go-job.lock'
+            'Runner.ps1.new','Runner.ps1.previous','Runner.ps1.rollback','Inventory.ps1.new','runner.json.new','patchplan-windows-inventory.exe','patchplan-windows-inventory.exe.new','patchplan-windows-inventory.exe.new.exe','pending-go.json','go-job.lock'
         foreach ($name in $names) {
             $path = Join-Path $expected $name
             if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
@@ -311,7 +341,7 @@ function Get-GoExecutable {
     $name = if ($UpgradeProbe) { 'Runner-probe-' + [Guid]::NewGuid().ToString('N') + '.exe' }
         else { 'patchplan-windows-inventory.exe' }
     $binary = Join-Path $directory $name
-    $stage = $binary + '.new'
+    $stage = $binary + '.new.exe'
     foreach ($path in @($directory,$binary,$stage)) {
         if ((Test-Path -LiteralPath $path) -and
             ((Get-Item -LiteralPath $path).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -338,6 +368,7 @@ function Get-GoExecutable {
             if ((Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash -ne $script:inventoryHash) {
                 throw 'Invalid Windows inventory executable.'
             }
+            Assert-ReleaseFile $stage
             $script:goRuntimeStep = 'install-runtime'
             if ([IO.File]::Exists($binary)) {
                 $backup = $binary + '.' + [Guid]::NewGuid().ToString('N') + '.bak'
@@ -353,6 +384,7 @@ function Get-GoExecutable {
             }
             else { [IO.File]::Move($stage,$binary) }
         }
+        Assert-ReleaseFile $binary
         $script:goRuntimeStep = 'return-runtime-path'
         return $binary
     } finally {
@@ -396,6 +428,14 @@ function Initialize-GoRuntime([string]$RunnerPath) {
         Write-RunnerLog 'go-runtime-failed' @{version=$agentVersion;step=$script:goRuntimeStep;type=$failure.GetType().FullName;code=$failure.HResult;reason=$reason}
         if ([IO.File]::Exists($rollback)) {
             try {
+                if ((Get-ReleasePolicy).Mode -ne 'disabled') {
+                        $testPath = Join-Path $directory ('Runner-recovery-' + [Guid]::NewGuid().ToString('N') + '.ps1')
+                        try {
+                            [IO.File]::Copy($rollback,$testPath)
+                            Assert-ReleaseFile $testPath -Runner
+                            if ((Get-FileHash -LiteralPath $testPath).Hash -ne (Get-FileHash -LiteralPath $rollback).Hash) { throw 'Rollback changed.' }
+                        } finally { if ([IO.File]::Exists($testPath)) { [IO.File]::Delete($testPath) } }
+                }
                 if ([IO.File]::Exists($RunnerPath)) {
                     $failedRunner = $RunnerPath + '.' + [Guid]::NewGuid().ToString('N') + '.failed'
                     [IO.File]::Replace($rollback,$RunnerPath,$failedRunner)
@@ -628,6 +668,7 @@ $Config = [IO.Path]::GetFullPath($Config)
 $directory = Split-Path -Parent $Config
 if (-not $InventoryOnly -and -not $UpgradeProbe) { $script:runnerLog = Join-Path $directory 'runner.log' }
 try {
+    if ((Get-ReleasePolicy).Strict) { Assert-ReleaseFile $PSCommandPath -Runner }
     $settings = Get-Content -LiteralPath $Config -Raw -Encoding UTF8 | ConvertFrom-Json
     $tls = if ($settings.PSObject.Properties['tlsPolicy']) { [string]$settings.tlsPolicy } else { 'SystemDefault' }
     if ($tls -notin 'Tls12','Tls13','SystemDefault') { throw 'Invalid agent TLS policy.' }
@@ -751,7 +792,7 @@ try {
     } else {
         if (-not (Initialize-GoRuntime $PSCommandPath)) { return }
         $windowsEvidence = $settings.channel -eq 'windows-update' -and $script:goReady
-        $reply = Invoke-JobApi 'poll' @{agentVersion=$agentVersion;trivyEvidence=$windowsEvidence;inventoryAttemptProtocol=$true;packageExceptions=$true;wantInstalledPackages=$true;reserveJob=$true;supportsRemoval=$true}
+        $reply = Invoke-JobApi 'poll' @{agentVersion=$agentVersion;signingMode=(Get-ReleasePolicy).Mode;trivyEvidence=$windowsEvidence;inventoryAttemptProtocol=$true;packageExceptions=$true;wantInstalledPackages=$true;reserveJob=$true;supportsRemoval=$true}
         $rollback = $PSCommandPath + '.rollback'
         if ($script:goReady -and [IO.File]::Exists($rollback)) { [IO.File]::Delete($rollback) }
         if ($reply.PSObject.Properties['agentUpdateAvailable'] -and $reply.agentUpdateAvailable) {

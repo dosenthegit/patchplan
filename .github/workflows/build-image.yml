@@ -27,6 +27,9 @@ jobs:
       - name: Verify Windows runtime rollback on Windows PowerShell 5.1
         shell: powershell
         run: .\scripts\windows-runtime-upgrade.test.ps1
+      - name: Check Windows signing policy on PowerShell 5.1
+        shell: powershell
+        run: .\scripts\windows-signing.test.ps1
       - name: Verify Windows Go job recovery
         shell: pwsh
         working-directory: agents/windows/go
@@ -110,7 +113,7 @@ jobs:
           npm_container audit --omit=dev --audit-level=high
           npm_container ci --omit=dev --ignore-scripts --no-audit --no-fund
           docker run --rm --network none -e PATCHPLAN_TIMEZONE=Europe/Stockholm -v "$GITHUB_WORKSPACE:/src:ro" -w /src "$base_image" \
-            node --test scripts/schedule-claim.test.mjs scripts/windows-central.test.mjs scripts/smtp.test.mjs scripts/integrations.test.mjs
+            node --test scripts/schedule-claim.test.mjs scripts/windows-central.test.mjs scripts/smtp.test.mjs scripts/integrations.test.mjs scripts/signing.test.mjs
           sha256sum package-lock.json
 
       - name: Build and check isolated integration service

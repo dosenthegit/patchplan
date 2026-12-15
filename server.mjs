@@ -1,3 +1,4 @@
+import {signing} from './signing.mjs';
 import {sbom} from './integrations/sbom.mjs';
 import {bridge,project} from "./integration-export.mjs";
 import {service} from './backup.mjs';
@@ -12,7 +13,7 @@ import worker from './dist/server/index.js';
 import { scheduler, InputError } from './schedule.mjs';
 import { reports } from './reports.mjs';
 import { demoApi } from './demo.mjs';
-import { windowsAgentArtifact, agentBootstrap, agentBundle, agentRuntime, goAgentBinary, goAgentManifest, downloadProxyContext, matchesHostAddress } from './agent-download.mjs';
+import { agentBootstrap, agentBundle, goAgentBinary, downloadProxyContext, matchesHostAddress } from './agent-download.mjs';
 import { security, securityMode } from './security.mjs';
 import { homeLogin } from './home-login.mjs';
 
@@ -57,8 +58,9 @@ if (agentOrigin && (!/^https?:\/\/(?:[a-z0-9.-]+|\[[a-f0-9:]+\])(?::\d+)?$/i.tes
 }
 
 const downloadProxy = downloadProxyContext(process.env.PATCHPLAN_AGENT_TRUSTED_PROXIES);
+const releases=signing(db,version);
 const schedule = scheduler(db,Date.now,{enterprise:access.enterprise,agentRelease:version,
-  autoUpdate:process.env.PATCHPLAN_AGENT_AUTO_UPDATE==='true',runtimeBundle:agentRuntime,goRuntimeBundle:goAgentManifest,windowsRuntimeArtifact:windowsAgentArtifact,centralTrivy:true});
+  autoUpdate:process.env.PATCHPLAN_AGENT_AUTO_UPDATE==='true',runtimeBundle:releases.runtime,goRuntimeBundle:releases.linux,windowsRuntimeArtifact:releases.artifact,signing:releases,centralTrivy:true});
 const trivyPending = new Set();
 async function scanNextTrivy(platform) {
   if (trivyPending.has(platform)) return;
@@ -227,6 +229,7 @@ const server = createServer({ headersTimeout:15_000, requestTimeout:45_000, maxH
     }
     if ((linuxBootstrap || url.pathname==='/api/schedule/agent-bootstrap') && req.method==='GET') {
       if (!bootstrapLink && principal.role!=='admin') return fail(res,403,'Administrator access is required.');
+      if(releases.strict())return fail(res,403,"Managed installation required.");
       const channel = linuxBootstrap ? 'linux' : url.searchParams.get('channel');
       const {filename,body} = agentBootstrap(channel,agentOrigin || (access.enterprise ? null : origin));
       return res.writeHead(200,{'Content-Type':'application/octet-stream','Cache-Control':'no-store',
@@ -236,7 +239,9 @@ const server = createServer({ headersTimeout:15_000, requestTimeout:45_000, maxH
     if (url.pathname.startsWith('/api/demo/')) {
       return respond(res,await demoApi(url.pathname,req.method,url.searchParams),{demo:true});
     }
-    const bodyLimit = url.pathname === '/api/runner/poll' ? 1024 * 1024 : isDownload || isGoBinaryDownload ? 1024 : isRunner ? 64 * 1024 : maxBodyBytes;
+    const signingPath=url.pathname==='/api/schedule/signing';
+    if(signingPath && principal?.role!=='admin')return fail(res,403,'Administrator access required.');
+    const bodyLimit = signingPath ? 48*1024*1024 : url.pathname === '/api/runner/poll' ? 1024 * 1024 : isDownload || isGoBinaryDownload ? 1024 : isRunner ? 64 * 1024 : maxBodyBytes;
     let body;
     if ((req.method === 'POST' && (isSchedule || isReport)) || (req.method === 'PUT' && url.pathname === '/api/workspace')) {
       if ((!isRunner && req.headers.origin !== origin) || (isRunner && req.headers.origin) || !req.headers['content-type']?.startsWith('application/json')) {
@@ -264,7 +269,19 @@ const server = createServer({ headersTimeout:15_000, requestTimeout:45_000, maxH
         try { payload = JSON.parse(body); } catch { return fail(res, 400, 'Invalid JSON.'); }
         if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return fail(res, 400, 'Invalid JSON.');
       }
+      if(signingPath){
+        if(!['POST','GET'].includes(req.method))return fail(res,405,'Method not allowed.');
+        const action=req.method==='GET'?'status':payload.action;
+        if(!['status','export','import','verify','publish','revoke','download'].includes(action))return fail(res,400,'Unknown signing action.');
+        auditSubject='signing '+action;
+        try{
+          const result=releases.api(action,{...payload,profile:payload.profile||url.searchParams.get('profile')},principal.id);
+          auditSubject+=' '+String(result.id||payload.id||result.target||'').replace(/[^a-z0-9-]/gi,'').slice(0,64);
+          return respond(res,result);
+        }catch(e){if(e instanceof SyntaxError||e instanceof TypeError)return fail(res,400,'Malformed signing envelope.');throw e}
+      }
       if (isDownload) {
+
         const credentials = req.headers.authorization;
         const host = schedule.downloadHost(credentials,fingerprint,payload.channel);
         if (!access.enterprise) {
@@ -275,6 +292,7 @@ const server = createServer({ headersTimeout:15_000, requestTimeout:45_000, maxH
             return denyHomeDownload(res,'host_address_changed',peer,source);
           }
         }
+        if(releases.strict(host.id))return fail(res,403,'Managed installation required.');
         const bundle = agentBundle(payload.channel,version);
         access.record({id:'agent:'+host.id,role:'agent'},req.method,url.pathname,200,payload.channel);
         return respond(res,bundle);
@@ -288,6 +306,7 @@ const server = createServer({ headersTimeout:15_000, requestTimeout:45_000, maxH
           if (!await matchesHostAddress(host.name,source)) return denyHomeDownload(res,'host_source_mismatch',peer,source);
           if (schedule.runtimeHost(credentials,fingerprint,'linux').name!==host.name) return denyHomeDownload(res,'host_address_changed',peer,source);
         }
+        if(releases.strict(host.id)&&!releases.linux(payload.architecture,version,host.id))return fail(res,409,"No approved Linux package.");
         const {body:binary,sha256}=goAgentBinary(payload.architecture);
         access.record({id:'agent:'+host.id,role:'agent'},req.method,url.pathname,200,payload.architecture);
         return res.writeHead(200,{'Cache-Control':'no-store','Content-Type':'application/octet-stream',

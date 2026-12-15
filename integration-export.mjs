@@ -9,6 +9,10 @@ export function project(db,ops,p,now=Date.now()){
   const rows=ops.health().filter(r=>allowed.has(r.id)).map(r=>{
     const {id,channel,contact,scan,job,jobTime,offers,overdue,packages,received}=r;
     const out={id,channel,contact,scan,job,jobTime,offers,overdue,packages,received};
+    if(p.signing===true){
+      const mode=db.prepare('SELECT mode FROM signing_agent WHERE host=? AND channel=?').get(id,channel)?.mode;
+      out.signingMode=mode||'unknown';
+    }
     if(p.names===true)out.name=clean(r.name);
     if(channel!=='winget'&&(p.inventory===true||p.findings===true)){
       const scanRow=db.prepare('SELECT result,received FROM trivy_scan WHERE host=?').get(id);

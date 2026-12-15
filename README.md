@@ -1,6 +1,8 @@
 # Patchplan
 
-Version 2.0.152
+Version 2.0.158
+
+Optional [agent signing pilot](docs/AGENT-SIGNING.md) for controlled Linux and Windows deployments. Disabled by default.
 
 Self-hosted patch management for Linux and Windows. Centralize software inventory, automate patch deployment, schedule maintenance, monitor agent health and generate compliance reports from a single web interface.
 See [Optional integrations](docs/INTEGRATIONS.md) for signed webhooks, GELF, TLS syslog, monitoring and inventory export. Disabled by default.
@@ -71,7 +73,7 @@ PATCHPLAN_ORIGIN=https://patchplan.example.com
 
 For a local test on the Docker host, use `PATCHPLAN_LISTEN_IP=127.0.0.1`, `PATCHPLAN_PORT=8087` and `PATCHPLAN_ORIGIN=http://localhost:8087`. Open the configured origin and sign in. Home sessions end after 12 hours, when the user signs out, or when the container restarts.
 
-For LAN or VPN access, place an HTTPS reverse proxy in front of Patchplan, preserve the external `Host` header and keep the backend private. Existing agents can poll and report without trusted proxy configuration. Agent file downloads through the proxy require `PATCHPLAN_AGENT_TRUSTED_PROXIES` set to the immediate peer IP as seen by the Patchplan container. Forward `X-Forwarded-Proto: https` and the real agent IP at the end of `X-Forwarded-For`. These rules apply to Synology and other reverse proxies.
+For LAN or VPN access, place an HTTPS reverse proxy in front of Patchplan, preserve the external `Host` header and keep the backend private. Existing agents can poll and report without trusted proxy configuration. Agent file downloads through the proxy require `PATCHPLAN_AGENT_TRUSTED_PROXIES` set to a comma-separated list of immediate proxy IPs or IPv4/IPv6 CIDRs as seen by the container (for example `10.42.8.0/28,192.0.2.9,2001:db8:42::/64`). Use a dedicated ingress range, never a shared pod network. The proxy must overwrite client-supplied forwarding headers. Zero-length prefixes are rejected. Enterprise uses gateway authentication and client certificates independently of this list. Forward `X-Forwarded-Proto: https` and the real agent IP at the end of `X-Forwarded-For`. These rules apply to Synology and other reverse proxies.
 
 Enterprise enrollment uses a device certificate, a one-time enrollment code and a per-channel token. See [Enterprise security](deployment/SECURITY.md).
 
@@ -214,7 +216,7 @@ Copyright (C) 2026 Dick Stenqvist (dosenthegit) and Patchplan contributors. Patc
 
 [Security](deployment/SECURITY.md) · [Docker Hub](https://hub.docker.com/r/d0sn/patchplan) · [GitHub](https://github.com/dosenthegit/patchplan)
 
-## Workspace navigation in 2.0.152
+## Workspace navigation in 2.0.157
 
 - **Overview** opens filtered views for updates, incomplete reports, overdue patches, agent contact and recent failures. Critical counts are reported Linux package findings. The same CVE can occur on several hosts or packages. Missing evidence is not proof of compliance.
 - **Host inventory** opens a compact host card. **Overview** links to host-filtered patches, installed packages, schedules, agent details, Operations and Linux vulnerabilities. Use **Properties** for edits and **Operations → Rollout status → Manual rollout records** to record separate verification evidence. Use Bulk edit for team, system, group, site and environment.

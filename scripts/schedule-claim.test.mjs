@@ -1536,3 +1536,15 @@ test('regular Windows Update inventories refresh machine applications without Wi
 import {windowsInventory} from '../windows-central.mjs';
 import {project} from '../integration-export.mjs';
 import {sbom} from '../integrations/sbom.mjs';
+
+test('Home accepts mixed proxy CIDRs only for the immediate peer',()=>{
+  const proxy=downloadProxyContext('10.42.8.0/28, 192.0.2.9,2001:db8:42::/64');
+  for(const ip of ['10.42.8.0','::ffff:10.42.8.15','192.0.2.9','2001:db8:42::abcd'])
+    assert.equal(proxy(ip,'192.0.2.1','https').source,'192.0.2.1');
+  for(const ip of ['10.42.8.16','10.42.7.255','2001:db8:42:1::1','bad'])
+    assert.equal(proxy(ip,'10.42.8.1','https').error,'proxy_not_trusted');
+  assert.equal(proxy('10.42.8.2','192.0.2.1','http').error,'proxy_https_header_invalid');
+  assert.equal(downloadProxyContext('::/1')('::ffff:10.42.8.1','192.0.2.1','https').error,'proxy_not_trusted');
+  for(const value of ['0.0.0.0/0','::/0','::/129','10.0.0.0/33','10.0.0.1/','10.0.0.1/8/1','::ffff:192.0.2.1/120','bad/8'])
+    assert.throws(()=>downloadProxyContext(value),/TRUSTED_PROXIES/);
+});

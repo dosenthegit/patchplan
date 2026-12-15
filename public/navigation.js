@@ -1,4 +1,4 @@
-import {isDemoMode} from './model.js?v=2.0.152';
+import {isDemoMode} from './model.js?v=2.0.158';
 
 const paths = {
   grid:'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
@@ -33,7 +33,7 @@ const sections=[
   ['Monitoring',[
     ['Operations','operations','activity','/operations'],['Reports','reports','clipboard','/reports'],
     ['Change history','history','history']]],
-  ['Administration',[['Settings','settings','filter','/settings']]]
+  ['Administration',[['Agent signing','signing','shield','/signing'],['Settings','settings','filter','/settings']]]
 ];
 const items=sections.flatMap(([,links])=>links);
 export const views=new Set(['guide',...items.filter(item=>!item[3]).map(item=>item[1])]);
@@ -67,4 +67,4 @@ if(page){
   }).catch(()=>{});
 }
 
-import './workspace.js?v=2.0.152';
+import './workspace.js?v=2.0.158';

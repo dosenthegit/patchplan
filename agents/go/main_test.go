@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/ed25519"
+	"encoding/base64"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -244,4 +246,21 @@ func TestInventoryPackageMetadata(t *testing.T) {
 		row:=meta[test.name]
 		if versions[test.name]!=test.version || row.Arch!=test.arch || row.Vendor!=test.vendor || row.Maintainer!=test.maintainer {t.Fatalf("%s: %+v %+v",test.manager,versions,row)}
 	}
+}
+
+func TestReleaseProof(t *testing.T) {
+ pub,priv,_:=ed25519.GenerateKey(nil)
+ p:=signingPolicy{Profile:"lab",Keys:[]string{base64.StdEncoding.EncodeToString(pub)}}
+ m:=`{"schema":"patchplan-release-v1","profile":"lab","target":"linux-amd64","issued":1,"expires":20,"version":"2.0.158","files":{"patchplan-agent-linux-amd64":"good"}}`
+ proof:=releaseProof{m,base64.StdEncoding.EncodeToString(ed25519.Sign(priv,[]byte(m)))}
+ if err:=p.verify(proof,"2.0.158","amd64","good",10);err!=nil{t.Fatal(err)}
+ for _,err:=range []error{
+ p.verify(proof,"2.0.158","amd64","bad",10),
+ p.verify(proof,"2.0.158","arm64","good",10),
+ p.verify(proof,"2.0.158","amd64","good",20),
+ p.verify(proof,"2.0.156","amd64","good",10),
+ p.verify(releaseProof{m+" ",proof.Signature},"2.0.158","amd64","good",10),
+ }{if err==nil{t.Fatal("invalid update accepted")}}
+ p.Deny=[]string{"good"}
+ if p.verify(proof,"2.0.158","amd64","good",10)==nil{t.Fatal("revoked digest accepted")}
 }

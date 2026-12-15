@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agent signing · Patchplan</title>
+  <script src="/theme.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/navigation.js?v=2.0.158"></script>
+  <script type="module" src="/signing.js?v=2.0.158"></script>
+</head>
+<body data-page="signing">
+  <div class="shell">
+    <aside id="sidebar" aria-label="Main menu"></aside>
+    <div class="workspace">
+      <header id="topbar"></header>
+      <main id="content">
+<div class="page-head"><div><h1>Agent signing</h1><p>Approve externally signed releases for this instance. Private keys stay with the signer.</p></div><button class="button" id="refresh">Refresh</button></div>
+<p id="notice" role="status"></p>
+<div id="signing" hidden>
+<section class="panel inventory"><h2>Trust policy</h2><label>Signing profile <select id="profile"></select></label><p id="policy"></p><p id="keys"></p>
+<p>Provision trust separately on each endpoint. The server cannot confirm local enforcement from a heartbeat.</p></section>
+<section class="panel inventory"><h2>Agent releases</h2>
+<div class="filter-bar"><select id="target" aria-label="Platform"><option>linux-amd64</option><option>linux-arm64</option><option>windows-amd64</option></select>
+<button class="button" id="export">Export signing package</button>
+<label class="button">Import signed JSON<input type="file" id="import" accept=".json" hidden></label></div>
+<p>Windows requires an additional Authenticode check on the host. Verification here covers the release manifest and file hashes.</p>
+<div id="releases"></div></section>
+<section class="panel inventory"><div class="page-head"><h2>Reported local policies</h2><button class="button" id="report">Export JSON</button></div><div id="agents"></div></section>
+</div></main></div></div></body></html>

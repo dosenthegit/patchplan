@@ -38,6 +38,8 @@
 !agents/linux/patchplan-runner.py
 !agents/linux/patchplan_inventory.py
 !agents/windows/
+!agents/windows/go/
+!agents/windows/go/**
 !agents/windows/Get-PatchplanAgent.ps1
 !agents/windows/Install-Runner.ps1
 !agents/windows/Inventory.ps1

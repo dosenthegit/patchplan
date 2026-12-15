@@ -2,7 +2,7 @@ import { lookup } from 'node:dns/promises';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
-import { isIP } from 'node:net';
+import { BlockList, isIP } from 'node:net';
 import { InputError } from './schedule.mjs';
 
 const linux = {directory:'linux',bootstrap:'Get-PatchplanAgent.sh',
@@ -102,14 +102,22 @@ function normalizeAddress(input) {
 }
 
 export function downloadProxyContext(configuredProxies) {
-  const proxies = (configuredProxies || '').split(',').map(value=>value.trim()).filter(Boolean).map(value=>{
-    const address = normalizeAddress(value);
-    if (!address) throw new Error('PATCHPLAN_AGENT_TRUSTED_PROXIES must contain only individual IP addresses.');
-    return address;
-  });
+  const lists = {4:new BlockList(), 6:new BlockList()};
+  for (const entry of (configuredProxies || '').split(',').map(s=>s.trim()).filter(Boolean)) {
+    const [address,prefix,...extra] = entry.split('/');
+    const ip = normalizeAddress(address);
+    const family = isIP(ip);
+    const type = family===4 ? 'ipv4' : 'ipv6';
+    if (!family || extra.length || (prefix!==undefined &&
+        (isIP(address)!==family || !/^[1-9][0-9]{0,2}$/.test(prefix) || Number(prefix)>(family===4?32:128)))) {
+      throw new Error('PATCHPLAN_AGENT_TRUSTED_PROXIES requires individual IPs or nonzero IPv4/IPv6 CIDRs.');
+    }
+    if (prefix===undefined) lists[family].addAddress(ip,type);
+    else lists[family].addSubnet(ip,Number(prefix),type);
+  }
   return (immediatePeer,forwarded,protocol) => {
     const peer = normalizeAddress(immediatePeer);
-    if (!proxies.includes(peer)) return {peer,error:'proxy_not_trusted'};
+    if (!peer || !lists[isIP(peer)].check(peer,isIP(peer)===4?'ipv4':'ipv6')) return {peer,error:'proxy_not_trusted'};
     if (protocol!=='https') return {peer,error:'proxy_https_header_invalid'};
     const source = normalizeAddress(typeof forwarded==='string' ? forwarded.split(',').at(-1).trim() : '');
     if (!source) return {peer,error:'proxy_client_ip_invalid'};

@@ -21,7 +21,7 @@ import tempfile
 import time
 from urllib import error, parse, request
 
-AGENT_VERSION = "2.0.152"
+AGENT_VERSION = "2.0.158"
 CONFIG = Path("/etc/patchplan-agent/runner.json")
 TRIVY_MANAGED = CONFIG.with_name("manage-trivy")
 STATE = Path("/var/lib/patchplan-agent")
@@ -333,7 +333,55 @@ def uninstall(config, request_id):
         time.sleep(2)
 
 
+POLICY = Path("/etc/patchplan-agent/signing.json")
+
+
+def verify_migration(offer, arch, digest, assets):
+    if not os.path.lexists(POLICY):
+        return
+    info = POLICY.lstat()
+    if (POLICY.is_symlink() or not POLICY.is_file() or info.st_uid or info.st_mode & 0o022 or info.st_size > 16384):
+        raise ValueError("Unsafe local release policy.")
+    policy = json.loads(POLICY.read_bytes())
+    proof = offer.get("proof") or {}
+    manifest = proof.get("manifest", "").encode("utf-8")
+    files = {name: hashlib.sha256(data).hexdigest() for name, data in assets.items()}
+    files["patchplan-agent-linux-" + arch] = digest
+    if any(h in policy.get("deny", []) for h in files.values()):
+        raise ValueError("Revoked migration artifact.")
+    if not proof and (policy["mode"] == "audit" or
+                      (policy["mode"] == "transition" and time.time() < policy["deadline"])):
+        print("Signing audit: no migration signature", file=sys.stderr)
+        return
+    if not manifest or policy["mode"] not in ("audit", "transition", "enforced"):
+        raise ValueError("Migration signature required.")
+    with tempfile.TemporaryDirectory() as work:
+        root = Path(work)
+        (root / "manifest").write_bytes(manifest)
+        (root / "sig").write_bytes(base64.b64decode(proof["signature"], validate=True))
+        for key in policy["keys"]:
+            public = base64.b64decode(key, validate=True)
+            if len(public) != 32:
+                continue
+            (root / "pub").write_bytes(bytes.fromhex("302a300506032b6570032100") + public)
+            result = subprocess.run(["/usr/bin/openssl", "pkeyutl", "-verify", "-pubin", "-rawin",
+                                     "-inkey", "pub", "-keyform", "DER", "-in", "manifest", "-sigfile", "sig"],
+                                    cwd=work, capture_output=True, timeout=10)
+            if result.returncode == 0:
+                break
+        else:
+            raise ValueError("Untrusted migration signature.")
+    m = json.loads(manifest)
+    if (m["schema"] != "patchplan-release-v1" or m["profile"] != policy["profile"]
+            or m["version"] != offer["version"] or m["target"] != "linux-" + arch
+            or m["issued"] > time.time() + 300 or m["expires"] <= time.time()
+            or any(m["files"].get(name) != h for name, h in files.items())):
+        raise ValueError("Migration manifest mismatch.")
+
+
 def update_runtime(config):
+    if os.path.lexists(POLICY):
+        return False
     if not config["url"].startswith("https://"):
         return False
     offer = api(config, "poll", {"agentVersion": AGENT_VERSION, "checkAgentUpdate": True}).get("update")
@@ -412,6 +460,20 @@ def migrate_to_go(config, offer):
     digest = hashlib.sha256(binary).hexdigest()
     if digest != offer["sha256"] or digest != header_hash:
         raise ValueError("The downloaded Go agent checksum does not match Patchplan.")
+    required = {
+        "patchplan-agent-go.service", "patchplan-agent-go.timer", "patchplan-agent-go.openrc",
+        "patchplan-agent-go-rollback.service", "patchplan-agent-go-rollback.timer",
+        "patchplan-agent-go-rollback.openrc", "patchplan-agent-go-rollback.sh",
+        "patchplan-agent-go-rollback-openrc.sh",
+    }
+    encoded = offer.get("serviceFiles")
+    if not isinstance(encoded, dict) or set(encoded) != required:
+        raise ValueError("The Go migration service files are incomplete.")
+    assets = {}
+    for name in required:
+        assets[name] = base64.b64decode(encoded[name], validate=True)
+
+    verify_migration(offer, arch, digest, assets)
     _migration_request(config, "go-stage", {"architecture": arch, "version": offer["version"], "sha256": digest})
 
     go_dir = Path("/usr/local/lib/patchplan-agent-go")
@@ -447,20 +509,6 @@ def migrate_to_go(config, offer):
             or snapshot.get("installedPackages", {}).get("state") == "error"):
         staged.unlink(missing_ok=True)
         raise ValueError("The staged Go agent cannot read this host's package inventory.")
-
-    required = {
-        "patchplan-agent-go.service", "patchplan-agent-go.timer", "patchplan-agent-go.openrc",
-        "patchplan-agent-go-rollback.service", "patchplan-agent-go-rollback.timer",
-        "patchplan-agent-go-rollback.openrc", "patchplan-agent-go-rollback.sh",
-        "patchplan-agent-go-rollback-openrc.sh",
-    }
-    encoded = offer.get("serviceFiles")
-    if not isinstance(encoded, dict) or set(encoded) != required:
-        staged.unlink(missing_ok=True)
-        raise ValueError("The Go migration service files are incomplete.")
-    assets = {}
-    for name in required:
-        assets[name] = base64.b64decode(encoded[name], validate=True)
 
     executable = go_dir / "patchplan-agent"
     backup = go_dir / "patchplan-agent.previous"
@@ -688,7 +736,7 @@ def work(config, journal_path):
     else:
         machine = {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(platform.machine().lower(), "")
         poll_data = {"trivyEvidence": True, "packageExceptions": True, "agentVersion": AGENT_VERSION,
-                     "agentRuntime": "python", "agentMigrationBridge": True, "architecture": machine,
+                     "agentRuntime": "python", "agentMigrationBridge": True, "signedMigration": os.path.lexists(POLICY), "architecture": machine,
                      "inventoryAttemptProtocol": True, "wantRepoPackages": bool(shutil.which("apt-get")), "wantInstalledPackages": True,
                      "reserveJob": True, "supportsRemoval": True}
         reply = api(config, "poll", poll_data)

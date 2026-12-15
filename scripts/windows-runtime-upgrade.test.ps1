@@ -13,6 +13,7 @@ $declaration = $ast.Find({
 $agentVersion = '2.0.101'
 $script:runtimeHealthy = $false
 function Write-RunnerLog($Event,$Details) {}
+function Get-ReleasePolicy { return @{Mode='disabled'} }
 function Test-GoRuntime {
     if (-not $script:runtimeHealthy) { throw 'Simulated launch failure' }
     return $true

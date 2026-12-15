@@ -417,3 +417,12 @@ dialog footer .host-delete-control { margin-inline-end:auto; }
 #host-panel-summary h3{margin:16px 0 8px}
 .card-links .button{white-space:normal;text-align:center}
 @media(max-width:540px){.card-links,.card-facts{grid-template-columns:1fr}#host-panel-summary td{white-space:normal;overflow-wrap:anywhere}}
+
+body[data-page="signing"] #signing { display:grid; gap:16px; min-width:0 }
+body[data-page="signing"] #signing[hidden] { display:none }
+#signing .panel { padding:18px; min-width:0 }
+#signing h2 { margin:0 0 12px }
+#signing p, #signing details { overflow-wrap:anywhere; max-width:100% }
+#signing .filter-bar { flex-wrap:wrap }
+#signing .table-wrap { overflow:auto }
+#signing td button { margin:2px; text-transform:capitalize }

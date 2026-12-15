@@ -43,6 +43,7 @@ server {
     location ^~ /api/runner/ { return 404; }
     location = /healthz { return 404; }
     location / {
+        location = /api/schedule/signing { client_max_body_size 48m; }
         auth_request /oauth2/auth;
         error_page 401 = /oauth2/sign_in;
         auth_request_set $patchplan_user $upstream_http_x_auth_request_user;

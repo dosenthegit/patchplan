@@ -40,7 +40,7 @@ COPY --from=build /app/dist/server/index.js dist/server/index.js
 COPY --from=go-agent /out/ /app/agents/go/build/
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 COPY integrations/sbom.mjs ./integrations/sbom.mjs
-COPY integration-export.mjs operations.mjs backup.mjs timezone.mjs server.mjs schedule.mjs vulnerabilities.mjs trivy-central.mjs windows-central.mjs inventory.mjs patch-management.mjs package-inventory.mjs reports.mjs report-pdf.mjs demo.mjs security.mjs agent-download.mjs home-login.mjs ./
+COPY signing.mjs integration-export.mjs operations.mjs backup.mjs timezone.mjs server.mjs schedule.mjs vulnerabilities.mjs trivy-central.mjs windows-central.mjs inventory.mjs patch-management.mjs package-inventory.mjs reports.mjs report-pdf.mjs demo.mjs security.mjs agent-download.mjs home-login.mjs ./
 COPY agents/ agents/
 COPY --from=build /app/public/model.js public/model.js
 COPY drizzle/*.sql drizzle/

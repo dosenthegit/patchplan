@@ -53,3 +53,9 @@ Thumbs.db
 agents/go/build/
 agents/go/patchplan-agent
 /integration-config/
+
+# Local signing material and exports
+/signing-private/
+/signing-out/
+*.pfx
+*.p12
