@@ -1,8 +1,12 @@
 # Patchplan
 
-Self-hosted patch management for Linux and Windows with scheduled maintenance, vulnerability scans and PDF reports.
+Self-hosted patch management for Linux and Windows with scheduled maintenance, central Linux vulnerability scans and PDF reports.
 
 Get the [Compose and configuration files on GitHub](https://github.com/dosenthegit/patchplan).
+
+Search installed Linux packages, Windows applications and KBs across hosts. Export a CycloneDX SBOM from **Package inventory** or schedule PDF reports under **Monitoring → Reports**.
+
+Optional [agent signing](https://github.com/dosenthegit/patchplan/blob/main/docs/AGENT-SIGNING.md) and [external integrations](https://github.com/dosenthegit/patchplan/blob/main/docs/INTEGRATIONS.md) are disabled by default. Enterprise supports two-person approval for signed releases.
 
 ## Deploy
 
@@ -65,7 +69,7 @@ For LAN or VPN use, place an HTTPS reverse proxy in front of the service and set
 | Poll and report from an already installed agent | Configure the agent with the correct server origin and its own credential. Ordinary polling and reporting do not require `PATCHPLAN_AGENT_TRUSTED_PROXIES`. |
 | Download agent files from Patchplan | Set `PATCHPLAN_AGENT_TRUSTED_PROXIES` and forward the HTTPS protocol and client address as described below. |
 
-These rules are the same for Synology and other reverse proxies. Set `PATCHPLAN_AGENT_TRUSTED_PROXIES` to the IP of the immediate peer as seen by the Patchplan container. Depending on the Docker network, this can be the proxy container IP or a Docker bridge gateway. For multiple trusted peers, use a comma-separated list of individual IP addresses.
+These rules are the same for Synology and other reverse proxies. Set `PATCHPLAN_AGENT_TRUSTED_PROXIES` to the IP of the immediate peer as seen by the Patchplan container. Depending on the Docker network, this can be the proxy container IP or a Docker bridge gateway. For multiple peers, use a comma-separated list of addresses and IPv4 or IPv6 CIDRs, for example `192.0.2.9,10.42.8.0/28,2001:db8:42::/64`. Restrict trust to dedicated proxies. Zero-length prefixes are rejected. Enterprise uses gateway authentication and client certificates independently of this list.
 
 The proxy must set `X-Forwarded-Proto` to `https` and put the actual agent IP at the end of `X-Forwarded-For`. If a download is denied, check the container log for `Patchplan agent download denied`. The `proxyPeer` field identifies the direct peer and `clientIp` identifies the forwarded agent address when available.
 

@@ -1,25 +1,34 @@
 # Patchplan
 
-Version 2.0.158
+**Version 2.0.158** · Self-hosted patch management for Linux and Windows
 
-Optional [agent signing pilot](docs/AGENT-SIGNING.md) for controlled Linux and Windows deployments. Disabled by default.
+Find which hosts need updates, schedule a pilot rollout and verify the result from a single web console. Patchplan tracks Windows Update and WinGet separately and runs Linux vulnerability scans centrally with Trivy.
 
-Self-hosted patch management for Linux and Windows. Centralize software inventory, automate patch deployment, schedule maintenance, monitor agent health and generate compliance reports from a single web interface.
-See [Optional integrations](docs/INTEGRATIONS.md) for signed webhooks, GELF, TLS syslog, monitoring and inventory export. Disabled by default.
+[Install](#install) · [Register agents](#agents) · [Agent signing](#agent-signing) · [SBOM and integrations](#sbom-and-integrations) · [Troubleshooting](#troubleshooting)
 
-
-![Patchplan overview](docs/images/patchplan-overview.png)
-
-![Patch management](docs/images/patchplan-patch-management.png)
+![Overview showing update offers and inventory health for sample hosts](docs/images/patchplan-overview.png)
 
 ## Features
 
-- Linux patch management for APT, DNF, APK and Zypper on openSUSE Leap.
-- Windows Update and WinGet as separate agent channels.
-- One-time and recurring maintenance schedules, pilot groups, host delays, concurrency limits and managed reboots.
-- Host inventory, agent health, automatic rollout status, reports and change history.
-- Central Trivy scans of Linux OS packages. Trivy runs in Patchplan and does not need to be installed on each host.
-- Docker deployment with persistent workspace data and Home or Enterprise security mode.
+- Search Linux packages, Windows applications and installed KBs across hosts.
+- Apply updates through APT, DNF, APK, Zypper on openSUSE Leap, Windows Update or WinGet.
+- Schedule one-time or recurring maintenance with host delays, concurrency limits and managed reboots.
+- Review job history, pending restarts, inventory freshness and Linux CVEs.
+- Generate PDF reports by team, system, host group or selected hosts and schedule email delivery.
+- Export CycloneDX SBOMs and optionally forward selected data to external systems.
+
+![Patches showing reported updates and host selection with sample data](docs/images/patchplan-patch-management.png)
+
+## Choose a security mode
+
+| Capability | Home | Enterprise (default) |
+|---|---|---|
+| Console access | One local administrator | HTTPS gateway with SSO and workspace roles |
+| Agent identity | Per-channel token | Enrollment code, device certificate and per-channel token |
+| Agent downloads | Trusted HTTPS proxy and registered client address | Authenticated gateway and verified client certificate |
+| Two-person release approval | Unavailable | Optional with two distinct administrators |
+
+For Enterprise, follow the [gateway and certificate setup](deployment/SECURITY.md) before starting the service. For a private lab, configure [Home mode](#home-mode) before deployment.
 
 ## Install
 
@@ -38,6 +47,31 @@ PATCHPLAN_TIMEZONE=Europe/Stockholm
 ```
 
 Use a zone such as `America/New_York` or `Etc/UTC` if appropriate. When upgrading from a release that used Stockholm time, set `Europe/Stockholm` to preserve existing schedule times. Review and resave schedules if you later change the time zone.
+
+### Home mode
+
+Add these settings to `.env` before starting:
+
+```dotenv
+PATCHPLAN_SECURITY_MODE=home
+PATCHPLAN_HOME_USERNAME=admin
+PATCHPLAN_HOME_PASSWORD='use-a-unique-password-of-at-least-12-characters'
+PATCHPLAN_ORIGIN=https://patchplan.example.com
+```
+
+For a local test on the Docker host, use `PATCHPLAN_LISTEN_IP=127.0.0.1`, `PATCHPLAN_PORT=8087` and `PATCHPLAN_ORIGIN=http://localhost:8087`. Open the configured origin and sign in. Home sessions end after 12 hours, when the user signs out, or when the container restarts.
+
+### Home reverse proxy
+
+For LAN or VPN access, preserve the external `Host` header and keep the backend private. Existing agents can poll and report without a trusted proxy list. For Home agent downloads, set the immediate proxy addresses as seen by the Patchplan container. You can mix individual addresses and IPv4 or IPv6 CIDRs.
+
+```dotenv
+PATCHPLAN_AGENT_TRUSTED_PROXIES=192.0.2.9,10.42.8.0/28,2001:db8:42::/64
+```
+
+Replace these examples with your own proxy addresses. On Kubernetes, restrict backend access to the ingress controller and use a dedicated ingress range. Avoid trusting a shared pod network. Invalid prefixes and `/0` prevent startup.
+
+The proxy must overwrite client-supplied forwarding headers, set `X-Forwarded-Proto` to `https` and place the actual agent IP last in `X-Forwarded-For`. For Enterprise, configure gateway authentication and client certificates separately.
 
 ### Deploy
 
@@ -60,23 +94,6 @@ For a local source build, leave `PATCHPLAN_IMAGE` empty and run `docker compose 
 
 The Compose service stores workspace data in the persistent `workspace-data` volume mounted at `/data`. Keep the same Compose project and volume when upgrading. Back up the volume before changing versions.
 
-### Home mode
-
-Add these settings to `.env` before starting:
-
-```dotenv
-PATCHPLAN_SECURITY_MODE=home
-PATCHPLAN_HOME_USERNAME=admin
-PATCHPLAN_HOME_PASSWORD='use-a-unique-password-of-at-least-12-characters'
-PATCHPLAN_ORIGIN=https://patchplan.example.com
-```
-
-For a local test on the Docker host, use `PATCHPLAN_LISTEN_IP=127.0.0.1`, `PATCHPLAN_PORT=8087` and `PATCHPLAN_ORIGIN=http://localhost:8087`. Open the configured origin and sign in. Home sessions end after 12 hours, when the user signs out, or when the container restarts.
-
-For LAN or VPN access, place an HTTPS reverse proxy in front of Patchplan, preserve the external `Host` header and keep the backend private. Existing agents can poll and report without trusted proxy configuration. Agent file downloads through the proxy require `PATCHPLAN_AGENT_TRUSTED_PROXIES` set to a comma-separated list of immediate proxy IPs or IPv4/IPv6 CIDRs as seen by the container (for example `10.42.8.0/28,192.0.2.9,2001:db8:42::/64`). Use a dedicated ingress range, never a shared pod network. The proxy must overwrite client-supplied forwarding headers. Zero-length prefixes are rejected. Enterprise uses gateway authentication and client certificates independently of this list. Forward `X-Forwarded-Proto: https` and the real agent IP at the end of `X-Forwarded-For`. These rules apply to Synology and other reverse proxies.
-
-Enterprise enrollment uses a device certificate, a one-time enrollment code and a per-channel token. See [Enterprise security](deployment/SECURITY.md).
-
 ## Use
 
 | Page | Purpose |
@@ -84,7 +101,9 @@ Enterprise enrollment uses a device certificate, a one-time enrollment code and 
 | Overview | Review OS distribution, update offers and scan evidence. |
 | Host inventory | Add and group hosts, review automatic rollout status and manage inventory. |
 | Agent status | Review contacts, channels, credentials and agent logs. |
-| Patch management | Compare installed and repository versions, inspect update offers and queue patches. |
+| Package inventory | Search by package or KB and use **Show hosts** to find installations. |
+| Administration → Agent signing | Manage signed releases and review reported signing modes. |
+| Patch management → Patches | Compare installed and repository versions, inspect update offers and queue patches. |
 | Scheduling | Manage patch and reboot jobs and review per-host results. |
 | Vulnerabilities | Review Linux OS package findings from Trivy. |
 | Reports | Generate compliance, package inventory, WinGet and vulnerability reports. |
@@ -129,6 +148,27 @@ In **Agent status**, **Update agent** queues a newer agent version for one chann
 
 Agents older than 2.0.29 need a one-time local update. On Linux, run `sudo bash install.sh --update`. To update Windows without changing its registration, download a fresh channel-specific `Get-PatchplanAgent.ps1` from **Agent status → Install agent** and run `Get-PatchplanAgent.ps1 -Channel windows-update -Update` in elevated PowerShell. For per-user WinGet, use `-Channel winget -Update` as the installed Windows user. Add `-WinGetSystem` for a system-wide WinGet installation. The updater retrieves the rendered runtime from Patchplan and refuses to replace files while the agent is running.
 
+On Alpine, install bootstrap prerequisites as root with `apk add bash python3 util-linux shadow musl-utils ca-certificates`. The agent uses an OpenRC service. On openSUSE Leap it uses a systemd timer. Alpine and Leap package offers do not include security advisory classification. Tumbleweed and transactional openSUSE editions use a different update workflow.
+
+If a Windows or Linux Go agent repeatedly fails to resume a journaled job, an administrator can queue a runtime update. The recovery update requires HTTPS and an idle host with no job in the server's running state. It preserves any unknown job and its local journal for verification. A Windows candidate also runs an inventory probe before installation, and its previous runner is retained until polling succeeds.
+
+## Agent signing
+
+**Optional pilot, disabled by default.** Open **Administration → Agent signing** to export a package for Linux AMD64, Linux ARM64 or Windows AMD64. Review and sign the files outside Patchplan. Keep private keys in the signing environment.
+
+1. Provision public trust separately on the server and hosts. Start with Audit on a pilot host.
+2. On Windows, sign the executable, bind its final digest and sign the PowerShell scripts with Authenticode. Sign the release manifest with Ed25519 for both platforms.
+3. Import the signed JSON. With `dual: true`, a different Enterprise administrator must review and publish the release.
+4. Request an update in **Agent status** or use configured automatic updates. Publishing makes a newer version eligible at an idle HTTPS poll.
+
+Test installation, updates and recovery before enabling Enforced. See the [signing guide](docs/AGENT-SIGNING.md) for profiles, offline verification, key rotation and limitations.
+
+## SBOM and integrations
+
+In the live workspace, administrators can use **Package inventory → Export SBOM** to download CycloneDX 1.6 JSON without enabling external integrations. Review the selected hosts and coverage timestamps. Missing inventory can leave the component list incomplete.
+
+The optional integration service supports signed webhooks, GELF, TLS syslog and a read API. Configure an explicit host scope and enable `inventory: true` in the JSON policy for external package and SBOM data. See [integration setup and access controls](docs/INTEGRATIONS.md).
+
 ## Operations
 
 ### Vulnerability scans
@@ -143,16 +183,6 @@ Supported package families are Debian, Ubuntu, Alpine, RHEL, Rocky Linux, AlmaLi
 
 Allow outbound HTTPS access from the Patchplan container to Trivy's vulnerability database registries. Trivy downloads current databases during scans and caches them under `/data/trivy` on the persistent data volume. Database updates do not require a new Patchplan image. Partial evidence, unsupported OS releases and scan failures are reported in the interface.
 
-#### Package inventory
-
-Search the latest reported Linux packages and Windows software by package, publisher, host or version. Filter by operating system, distribution, site, environment, host group, host, scope, version status or reported security update. **Show hosts** opens matching installations across hosts. Linux package rows come from the patch inventory and include installed versions, reported candidates and repository differences.
-
-#### Windows application inventory
-
-Open **Package inventory**, select a host and choose **Refresh application inventory**. The Windows Update agent reads machine-wide applications from both uninstall registry views. Select **Show hosts** beside an application to see the reporting hosts, installed versions and inventory timestamps. Results reflect the latest available inventory for each host. CVE assessment is available for Linux hosts.
-
-If a Windows or Linux Go agent repeatedly fails to resume a journaled job, an administrator can queue a runtime update. The recovery update requires HTTPS and an idle host with no job in the server's running state. It preserves any unknown job and its local journal for verification. A Windows candidate also runs an inventory probe before installation, and its previous runner is retained until polling succeeds.
-
 If outbound HTTPS is intercepted by a TLS proxy, mount its public root CA as a read-only PEM file and set `PATCHPLAN_TRIVY_CA_FILE` to the path inside the container. TLS verification remains enabled.
 
 ```yaml
@@ -164,7 +194,13 @@ services:
       - ./proxy-ca.pem:/run/patchplan-ca/proxy-ca.pem:ro
 ```
 
-On Alpine, install bootstrap prerequisites as root with `apk add bash python3 util-linux shadow musl-utils ca-certificates`. The agent uses an OpenRC service. On openSUSE Leap it uses a systemd timer. Alpine and Leap package offers do not include security advisory classification. Tumbleweed and transactional openSUSE editions use a different update workflow.
+### Package inventory
+
+Search the latest reported Linux packages and Windows software, including installed KBs, by package, publisher, host or version. Filter by operating system, distribution, site, environment, host group, host, scope, version status or reported security update. **Show hosts** opens matching installations across hosts. Linux package rows come from the patch inventory and include installed versions, reported candidates and repository differences.
+
+#### Windows application inventory
+
+Open **Package inventory**, select a host and choose **Refresh application inventory**. The Windows Update agent reads machine-wide applications from both uninstall registry views. Select **Show hosts** beside an application to see the reporting hosts, installed versions and inventory timestamps. Results reflect the latest available inventory for each host. CVE assessment is available for Linux hosts.
 
 ### Scheduling and rollouts
 
@@ -174,7 +210,7 @@ Schedules support one-time or recurring patching and restarts, with start window
 
 ### Reports and email
 
-Under **Administration → Reports**, create and download PDF reports or configure delivery by email. Report types include compliance, WinGet and Linux vulnerability findings. Depending on the report type, filters include operating system, distribution, site, environment and host group. Scheduled delivery uses the workspace time zone.
+Under **Monitoring → Reports**, create and download PDF reports or configure delivery by email. Choose Patch compliance, Package inventory, WinGet or Vulnerabilities (Linux). Depending on the report type, filters include operating system, distribution, site, environment and host group. Scheduled delivery uses the workspace time zone.
 
 Example SMTP settings:
 
@@ -210,13 +246,7 @@ Operators and administrators can choose **Queue inventory scan** for a registere
 
 Live overview, agent status, host status, patch inventory and scheduling refresh in the background every 30 seconds. Refresh pauses in a hidden tab or while editing, using a dialog or reviewing expanded run details.
 
-## License
-
-Copyright (C) 2026 Dick Stenqvist (dosenthegit) and Patchplan contributors. Patchplan code and documentation are licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE). This applies to Patchplan itself, not to third-party components. Components included with the Docker image keep their own licenses and notices; for example, Trivy is under Apache License 2.0, documented in `licenses/trivy/`. Review each component’s terms before redistributing the image. Source availability requirements apply when you distribute Patchplan or make a modified version available for network use.
-
-[Security](deployment/SECURITY.md) · [Docker Hub](https://hub.docker.com/r/d0sn/patchplan) · [GitHub](https://github.com/dosenthegit/patchplan)
-
-## Workspace navigation in 2.0.157
+## Workspace navigation
 
 - **Overview** opens filtered views for updates, incomplete reports, overdue patches, agent contact and recent failures. Critical counts are reported Linux package findings. The same CVE can occur on several hosts or packages. Missing evidence is not proof of compliance.
 - **Host inventory** opens a compact host card. **Overview** links to host-filtered patches, installed packages, schedules, agent details, Operations and Linux vulnerabilities. Use **Properties** for edits and **Operations → Rollout status → Manual rollout records** to record separate verification evidence. Use Bulk edit for team, system, group, site and environment.
@@ -224,7 +254,7 @@ Copyright (C) 2026 Dick Stenqvist (dosenthegit) and Patchplan contributors. Patc
 - **Scheduling** applies team and system filters to plans and their run history. Membership is based on current plan targets. The host filter checks actual participants for the latest 80 matching runs. Run totals describe the full job. Host results show only the selected host.
 - **Operations** includes rollout verification, attention, restart and compliance views. Patch compliance lists the first 500 overdue offers ordered by deadline, before local filtering.
 - **Change history** combines workspace history with the latest 200 package changes and, for administrators, up to 200 audit records. The security audit has its own searchable tab and JSON export.
-- **Settings** gathers General, Agents, Patch policies, Maintenance windows, Notifications, Access control and Backup. Administrators can set regular scans to 1–12 hours (default 6). Docker-managed settings are read-only.
+- **Settings** gathers General, Agents, Patch policies, Maintenance windows, Notifications, Access control, Integrations and Backup. Administrators can set regular scans to 1–12 hours (default 6). Docker-managed settings are read-only.
 
 Use Search in the header to find hosts, software, KBs and reported Linux CVEs. Table options applies to displayed rows. Sorting and CSV export are page-local. Column preferences stay in the current browser. Dates use the workspace time zone. Input fields for manual verification still use the device time zone.
 
@@ -259,3 +289,9 @@ docker compose run --rm --no-deps --entrypoint node workspace backup.mjs patchpl
 The command creates a separate verified restored.sqlite inside the data volume. It refuses to overwrite an existing restore. Plans and report schedules are disabled, waiting jobs cancelled, running jobs marked unknown and pending agent upgrades cleared. Keep the original database and all its SQLite sidecars together. Test the restored file in a separate isolated volume as patchplan.sqlite with no old WAL or SHM files. Review agent identities, pending removals, alert recipients, policies and schedules before reconnecting agents. Restart the original instance with `docker compose start workspace` after a rehearsal.
 
 Run `PATCHPLAN_TIMEZONE=Europe/Stockholm node scripts/benchmark.mjs` to measure synthetic 500 and 1,000 host datasets with 100 packages per host. The process-local inventory cache retains at most eight small pages and invalidates on inventory writes. Compare first reads and repeated reads separately.
+
+## License
+
+Copyright (C) 2026 Dick Stenqvist (dosenthegit) and Patchplan contributors. Patchplan code and documentation are licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE). This applies to Patchplan itself, not to third-party components. Components included with the Docker image keep their own licenses and notices; for example, Trivy is under Apache License 2.0, documented in `licenses/trivy/`. Review each component’s terms before redistributing the image. Source availability requirements apply when you distribute Patchplan or make a modified version available for network use.
+
+[Security](deployment/SECURITY.md) · [Docker Hub](https://hub.docker.com/r/d0sn/patchplan) · [GitHub](https://github.com/dosenthegit/patchplan)

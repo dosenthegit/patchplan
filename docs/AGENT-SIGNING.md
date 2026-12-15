@@ -1,4 +1,4 @@
-# Agent signing pilot · 2.0.157
+# Agent signing pilot
 
 Use a test instance and one disposable host per platform. Leave production on Disabled until your installation, upgrade and recovery tests pass. No external signing service, signing key or credentials are bundled. Do not copy a private key into the Patchplan tree, container or API.
 
@@ -65,11 +65,11 @@ node scripts/sign-release.mjs verify "$keys/signed.json" "$keys/policy.json"
 node scripts/sign-release.mjs unpack "$keys/signed.json" "$keys/policy.json" "$keys/verified"
 ```
 
-Use a single profile policy for offline verification. Unpack creates a new directory only. Keep verified files protected. Do not execute unsigned bootstrap downloaders to install a verified bundle. Import signed JSON → Verify → Publish. Publishing makes a version eligible under existing update settings. It does not force reinstall the same version. The manifest lifetime is 30 days. Renew before expiration. Use a newer server version to exercise a full signed upgrade from 2.0.157.
+Use a single profile policy for offline verification. Unpack creates a new directory only. Keep verified files protected. Do not execute unsigned bootstrap downloaders to install a verified bundle. Import signed JSON → Verify → Publish. Publishing makes a version eligible under existing update settings. It does not force reinstall the same version. The manifest lifetime is 30 days. Renew before expiration. Use a newer server version to exercise a full signed upgrade from the current release.
 
 ## 3. Linux
 
-Provision a single profile at /etc/patchplan-agent/signing.json via configuration management, root-owned mode 0600 under a root-owned 0700 directory. Keep only the relevant profile, mode, public keys, optional deadline and deny list. The file must contain the same profile name and raw keys as the release. Removing it disables verification. Use a trusted initial deployment of the verified 2.0.157 bundle. Run the existing install.sh from that directory with the usual enrollment arguments. The Python bridge requires /usr/bin/openssl with Ed25519 support for signed migration. It validates the binary and all service and rollback files before executing the candidate. A local policy disables ordinary Python self-updates. Use Agent status → Migrate to Go when idle. Existing Go agents need a trusted first upgrade before enforcing signatures. Never run two timers concurrently.
+Provision a single profile at /etc/patchplan-agent/signing.json via configuration management, root-owned mode 0600 under a root-owned 0700 directory. Keep only the relevant profile, mode, public keys, optional deadline and deny list. The file must contain the same profile name and raw keys as the release. Removing it disables verification. Use a trusted initial deployment of the verified bundle for the current release. Run the existing install.sh from that directory with the usual enrollment arguments. The Python bridge requires /usr/bin/openssl with Ed25519 support for signed migration. It validates the binary and all service and rollback files before executing the candidate. A local policy disables ordinary Python self-updates. Use Agent status → Migrate to Go when idle. Existing Go agents need a trusted first upgrade before enforcing signatures. Never run two timers concurrently.
 
 Check journalctl -u patchplan-agent-go.service and the last contact, inventory and policy report. Go checks the version, architecture, digest, signature and expiration before staging a new executable. The existing binary is retained by hard link on the same filesystem for check-in recovery. Recovery is not a guarantee against power loss or a compromised prior installation.
 

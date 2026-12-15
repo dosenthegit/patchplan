@@ -1,4 +1,4 @@
-# Optional integrations · 2.0.157
+# Optional integrations
 
 This pilot supports one outbound destination and one read-only client per deployment. Both share the same explicit host scope. New installations, restarts and restores start suspended. No agent changes are needed for export. The service has no workspace database, Docker socket or agent secrets. It reads the published snapshot, stores its own queue and writes numeric delivery feedback. Treat both volumes as confidential.
 
@@ -63,7 +63,7 @@ With a working Go runtime, the Windows Update SYSTEM task refreshes machine appl
 
 Each patchplan:coverage metadata property contains a JSON string for one host channel. The timestamp on metadata is the export time. Component patchplan:received is the source inventory time in UTC. Review application and KB status independently. Missing means no evidence, failed can retain older rows, stale means older than 12 hours, refresh-needed means newer patch inventory exists, and incomplete indicates limited evidence. Current describes the reported inventory only. A host without components may still appear in coverage. Publisher is the registry publisher, not a verified manufacturer. External API access still requires inventory=true and explicit reader permission for /v1/sbom. Update both images together.
 
-## Linux evidence in 2.0.157
+## Linux evidence
 
 Both SBOM exports include the distribution, OS version and running kernel when reported. The kernel is the one visible to the agent and can belong to a container host. The Linux Go and Python agents report package architecture and RPM vendor or Debian/Alpine maintainer when available. The maintainer label is separate from supplier and email addresses are omitted. Package URLs use the detected package manager, distribution ID, package version and architecture. RPM epochs are separate qualifiers. Older reports can lack metadata. Update the agent and queue inventory before comparing exports.
 
