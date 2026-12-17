@@ -1,0 +1,11 @@
+services:
+  workspace:
+    environment:
+      PATCHPLAN_TUF_REPOSITORY_DIR: /run/patchplan/tuf
+    volumes:
+      - type: bind
+        source: ${PATCHPLAN_TUF_PUBLIC_REPOSITORY:?Set the path to the public TUF repository}
+        target: /run/patchplan/tuf
+        read_only: true
+        bind:
+          create_host_path: false

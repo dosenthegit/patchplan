@@ -21,12 +21,105 @@ import tempfile
 import time
 from urllib import error, parse, request
 
-AGENT_VERSION = "2.0.158"
+AGENT_VERSION = "2.2.1"
 CONFIG = Path("/etc/patchplan-agent/runner.json")
 TRIVY_MANAGED = CONFIG.with_name("manage-trivy")
 STATE = Path("/var/lib/patchplan-agent")
 BOOT = Path("/proc/sys/kernel/random/boot_id")
 PACKAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+_:-]{0,119}")
+SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+
+def safe_package(value):
+    return isinstance(value, str) and PACKAGE.fullmatch(value) and not value.endswith(("+", "-", ":"))
+
+def local_permits(config, action):
+    # Compatibility collector. Mutating jobs require the Go agent and Guard.
+    return False
+
+def valid_job(job):
+    if not isinstance(job, dict) or type(job.get("deadline")) is not int or job["deadline"] <= 0:
+        return False
+    if not isinstance(job.get("id"),str) or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}",job["id"]):
+        return False
+    packages = job.get("packages")
+    excluded = job.get("excluded")
+    if excluded is None:
+        excluded = []
+    if job.get("action") == "reboot":
+        return packages in (None, []) and excluded == []
+    return (job.get("action") == "linux" and isinstance(packages,list) and len(packages)<=50
+            and isinstance(excluded,list) and len(excluded)<=2500 and all(map(safe_package,packages+excluded)))
+
+def permits_job(config,job):
+    return valid_job(job) and local_permits(config,job["action"]) and (
+        job["action"] != "linux" or len(job["packages"]) > 0 or config.get("allowPatchAll",False) is True)
+
+def command_env(extra=None):
+    allowed = {"HTTP_PROXY","HTTPS_PROXY","NO_PROXY","http_proxy","https_proxy","no_proxy","SSL_CERT_FILE","SSL_CERT_DIR"}
+    env = {k:v for k,v in os.environ.items() if k in allowed}
+    env.update(PATH=SYSTEM_PATH, LC_ALL="C", DEBIAN_FRONTEND="noninteractive", HOME="/root")
+    if extra:
+        if set(extra) != {"ZYPP_CONF"} or not re.fullmatch(r"/tmp/tmp[A-Za-z0-9_-]+/zypp\.conf",extra["ZYPP_CONF"]):
+            raise ValueError("Unexpected package manager environment")
+        env.update(extra)
+    return env
+
+def trusted_executable(program):
+    for base in SYSTEM_PATH.split(":"):
+        name = Path(program).name
+        candidate = Path(base) / name
+        try:
+            resolved = candidate.resolve(strict=True)
+            if resolved.is_file() and os.access(resolved, os.X_OK) and all(
+                p.stat().st_uid == 0 and not p.stat().st_mode & 0o022 for p in (resolved,*resolved.parents)
+            ):
+                return str(resolved)
+        except OSError:
+            continue
+    raise ValueError("Trusted distribution executable unavailable")
+
+def allowed_patch_command(argv):
+    if not argv:
+        return False
+    name, args = Path(argv[0]).name, list(argv[1:])
+    if name == "shutdown":
+        return args == ["-r","+1","Scheduled Patchplan restart"]
+    if name == "reboot":
+        return argv[0] == "/sbin/reboot" and not args
+    if name == "apt-get":
+        if args == ["-o","APT::Update::Error-Mode=any","update"]:
+            return True
+        if len(args)>=2 and args[0]=="-o" and re.fullmatch(r"Dir::Etc::preferences=/tmp/tmp[A-Za-z0-9_-]+",args[1]):
+            args=args[2:]
+        if args[:4] != ["-y","-o","Dpkg::Options::=--force-confold","--no-remove"]:
+            return False
+        args=args[4:]
+        return args==["upgrade"] or args[:3]==["--only-upgrade","install","--"] and 0<len(args[3:])<=50 and all(map(safe_package,args[3:]))
+    if name in {"dnf","dnf5"}:
+        while args and args[0].startswith("--exclude="):
+            if not safe_package(args.pop(0).split("=",1)[1]):
+                return False
+        if args[:3]!=["-y","--refresh","upgrade"]:
+            return False
+        args=args[3:]
+    elif name=="zypper":
+        if args==["--non-interactive","refresh"]:
+            return True
+        if args[:3]!=["--non-interactive","--no-refresh","update"]:
+            return False
+        args=args[3:]
+    elif name=="apk":
+        if args==["update"]:
+            return True
+        if args[:1]!=["upgrade"]:
+            return False
+        args=args[1:]
+        if args[:3]==["--no-self-upgrade","--ignore","--"]:
+            return 0<len(args[3:])<=20000 and all(map(safe_package,args[3:]))
+    else:
+        return False
+    return not args or args[0]=="--" and 0<len(args[1:])<=50 and all(map(safe_package,args[1:]))
+
 
 
 class NoRedirect(request.HTTPRedirectHandler):
@@ -80,15 +173,16 @@ def save(path, data):
 
 
 def output(argv):
-    return subprocess.check_output(argv, text=True, timeout=90, stderr=subprocess.STDOUT)
+    return subprocess.check_output([trusted_executable(argv[0]),*argv[1:]], env=command_env(), text=True, timeout=90, stderr=subprocess.STDOUT)
 
 
 def run(argv, environment=None):
-    env = {**os.environ, "LC_ALL": "C", "DEBIAN_FRONTEND": "noninteractive"}
-    if environment:
-        env.update(environment)
+    if not allowed_patch_command(argv):
+        raise ValueError("Command rejected by local patch allowlist")
+    env = command_env(environment)
+    executable = trusted_executable(argv[0])
     with tempfile.TemporaryFile() as log:
-        process = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL,
+        process = subprocess.run([Path(argv[0]).name,*argv[1:]], executable=executable, env=env, stdin=subprocess.DEVNULL,
                                  stdout=log, stderr=subprocess.STDOUT)
         log.seek(max(0, log.tell() - 5400))
         return process.returncode, log.read().decode(errors="replace").strip()
@@ -115,15 +209,15 @@ def result(state, message, installed="", reboot=False, package_output=""):
 
 
 def patch(raw, excluded=None):
-    if not isinstance(raw, list) or len(raw) > 50 or not all(isinstance(p, str) and PACKAGE.fullmatch(p) for p in raw):
+    if not isinstance(raw, list) or len(raw) > 50 or not all(map(safe_package,raw)):
         return result("failed", "Invalid package list.")
     from patchplan_inventory import apk_installed, package_manager
     manager = package_manager()
     if not manager:
         return result("failed", "This Linux distribution or package manager is unsupported.")
     binary = Path(manager).name
-    excluded = excluded or []
-    if not isinstance(excluded, list) or not all(isinstance(p, str) and PACKAGE.fullmatch(p) for p in excluded):
+    excluded = [] if excluded is None else excluded
+    if not isinstance(excluded, list) or len(excluded)>2500 or not all(map(safe_package,excluded)):
         return result("action", "Invalid package exceptions.")
     debian = binary == "apt-get"
     read_packages = apk_installed if binary == "apk" else lambda: installed_packages(debian)
@@ -156,7 +250,7 @@ def patch(raw, excluded=None):
     if excluded and binary == "zypper":
         # Give only this solver process a private locks file. Preserve the
         # system's existing locks and the rest of its zypp configuration.
-        source = Path(os.environ.get("ZYPP_CONF", "/etc/zypp/zypp.conf"))
+        source = Path("/etc/zypp/zypp.conf")
         config = configparser.RawConfigParser(strict=False)
         config.optionxform = str
         if source.exists():
@@ -301,7 +395,12 @@ def uninstall(config, request_id):
                 subprocess.run(["userdel", "patchplan-scan"], check=True, timeout=30)
             owned.unlink()
         if go_dir.exists():
-            shutil.rmtree(go_dir)
+            for name in ("patchplan-agent", "patchplan-agent.previous", "patchplan-agent.staged", "patchplan-agent.next", "rollback.sh", "rollback-openrc.sh"):
+                (go_dir / name).unlink(missing_ok=True)
+            try:
+                go_dir.rmdir()
+            except OSError:
+                pass  # Preserve unexpected or externally managed files.
         for path in [*STATE.glob("rejected-*.json"), STATE / "pending.tmp", STATE / "pending.json",
                      STATE / "go-migration.pending", STATE / "go-migration.healthy", STATE / "go-migration.healthy.new",
                      STATE / "lock", TRIVY_MANAGED, CONFIG]:
@@ -336,13 +435,43 @@ def uninstall(config, request_id):
 POLICY = Path("/etc/patchplan-agent/signing.json")
 
 
+TUF_POLICY = Path("/etc/patchplan-agent/tuf.json")
+TUF_VERIFIER = Path("/usr/local/lib/patchplan-trust/patchplan-tuf")
+
+def tuf_ready():
+    try:
+        for path in (TUF_POLICY, TUF_VERIFIER):
+            if not path.is_file():
+                return False
+            for item in (path, *path.parents):
+                st = item.lstat()
+                if item.is_symlink() or st.st_uid or st.st_mode & 0o022:
+                    return False
+        return True
+    except OSError:
+        return False
+
+def verify_tuf(version, files):
+    if not os.path.lexists(TUF_POLICY):
+        return
+    if not tuf_ready():
+        raise ValueError("TUF local trust files missing or unsafe.")
+    subprocess.run([str(TUF_VERIFIER), "verify", str(TUF_POLICY), version,
+                    *[name + "=" + digest for name, digest in files.items()]],
+                   cwd="/", capture_output=True, check=True, timeout=100)
+
 def verify_migration(offer, arch, digest, assets):
+    verify_tuf(offer["version"], {**{name: hashlib.sha256(data).hexdigest() for name, data in assets.items()}, "patchplan-agent-linux-" + arch: digest})
     if not os.path.lexists(POLICY):
+        if not tuf_ready():
+            raise ValueError("Independently provisioned migration trust required.")
         return
     info = POLICY.lstat()
     if (POLICY.is_symlink() or not POLICY.is_file() or info.st_uid or info.st_mode & 0o022 or info.st_size > 16384):
         raise ValueError("Unsafe local release policy.")
     policy = json.loads(POLICY.read_bytes())
+    if not tuf_ready() and policy.get("mode") != "enforced":
+        raise ValueError("Enforced migration trust required.")
     proof = offer.get("proof") or {}
     manifest = proof.get("manifest", "").encode("utf-8")
     files = {name: hashlib.sha256(data).hexdigest() for name, data in assets.items()}
@@ -380,41 +509,9 @@ def verify_migration(offer, arch, digest, assets):
 
 
 def update_runtime(config):
-    if os.path.lexists(POLICY):
-        return False
-    if not config["url"].startswith("https://"):
-        return False
-    offer = api(config, "poll", {"agentVersion": AGENT_VERSION, "checkAgentUpdate": True}).get("update")
-    if not offer:
-        return False
-    version = offer["version"]
-    if (offer["channel"] != "linux" or not re.fullmatch(r"[0-9]{1,6}(\.[0-9]{1,6}){2}", version)
-            or tuple(map(int, version.split("."))) <= tuple(map(int, AGENT_VERSION.split(".")))):
-        raise ValueError("Invalid runtime release.")
-    app = Path(__file__).resolve().parent
-    if app != Path("/usr/local/lib/patchplan-agent") or any(
-            path.stat().st_uid != 0 or path.stat().st_mode & 0o022 for path in (app, *app.parents)):
-        raise ValueError("The runtime directory must be protected by root ownership.")
-    targets = {"patchplan_inventory.py": "patchplan_inventory.py", "patchplan-runner.py": "runner.py"}
-    with tempfile.TemporaryDirectory(prefix=".update-", dir=app) as directory:
-        stage = Path(directory)
-        for source, name in targets.items():
-            raw = base64.b64decode(offer["files"][source], validate=True)
-            compile(raw, name, "exec")
-            (stage / name).write_bytes(raw)
-            (stage / name).chmod(0o644 if source==name else 0o755)
-            shutil.copy2(app / name, stage / (name + ".previous"))
-        updated = []
-        try:
-            for name in targets.values():
-                (stage / name).replace(app / name)
-                updated.append(name)
-        except OSError:
-            for name in reversed(updated):
-                (stage / (name + ".previous")).replace(app / name)
-            raise
-    print("Agent runtime updated to " + version)
-    return True
+    # The legacy Python bridge is not a trusted code-update mechanism.
+    # Update it locally from an independently verified package or use migration.
+    return False
 
 
 def _migration_request(config, endpoint, payload, binary=False):
@@ -456,7 +553,7 @@ def migrate_to_go(config, offer):
     if (STATE / "pending.json").exists() or (STATE / "go-migration.pending").exists():
         raise ValueError("A pending job or migration is already present.")
 
-    binary, header_hash = _migration_request(config, "go-binary", {"architecture": arch}, binary=True)
+    binary, header_hash = _migration_request(config, "go-binary", {"architecture": arch, "tufReady": tuf_ready()}, binary=True)
     digest = hashlib.sha256(binary).hexdigest()
     if digest != offer["sha256"] or digest != header_hash:
         raise ValueError("The downloaded Go agent checksum does not match Patchplan.")
@@ -474,7 +571,7 @@ def migrate_to_go(config, offer):
         assets[name] = base64.b64decode(encoded[name], validate=True)
 
     verify_migration(offer, arch, digest, assets)
-    _migration_request(config, "go-stage", {"architecture": arch, "version": offer["version"], "sha256": digest})
+    _migration_request(config, "go-stage", {"architecture": arch, "version": offer["version"], "sha256": digest, "tufReady": tuf_ready()})
 
     go_dir = Path("/usr/local/lib/patchplan-agent-go")
     if go_dir.is_symlink():
@@ -736,16 +833,15 @@ def work(config, journal_path):
     else:
         machine = {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(platform.machine().lower(), "")
         poll_data = {"trivyEvidence": True, "packageExceptions": True, "agentVersion": AGENT_VERSION,
-                     "agentRuntime": "python", "agentMigrationBridge": True, "signedMigration": os.path.lexists(POLICY), "architecture": machine,
+                     "agentRuntime": "python", "agentMigrationBridge": False, "signedMigration": os.path.lexists(POLICY), "tufReady": tuf_ready(), "architecture": machine,
                      "inventoryAttemptProtocol": True, "wantRepoPackages": bool(shutil.which("apt-get")), "wantInstalledPackages": True,
-                     "reserveJob": True, "supportsRemoval": True}
+                     "reserveJob": True, "supportsRemoval": False}
+        patch_allowed = local_permits(config,"linux")
+        poll_data["permissions"] = dict(account="root", patch=patch_allowed,
+            bulk=patch_allowed and config.get("allowPatchAll",False) is True,
+            reboot=local_permits(config,"reboot"), remove=local_permits(config,"removal"),
+            update=local_permits(config,"agent-update"), tuf=tuf_ready())
         reply = api(config, "poll", poll_data)
-        if reply.get("agentUpdateAvailable"):
-            try:
-                if update_runtime(config):
-                    return
-            except (OSError, ValueError, KeyError, TypeError, SyntaxError):
-                print("Agent runtime update failed. Check HTTPS connectivity and installed runtime files.", file=sys.stderr)
         if not reply["job"] and not reply.get("removal") and reply.get("inventoryDue"):
             attempt = reply.get("inventoryAttempt")
             report_data = dict(poll_data)
@@ -768,9 +864,12 @@ def work(config, journal_path):
             job_id = reply["removal"].get("id", "")
             if not isinstance(job_id,str) or not re.fullmatch(r"[a-f0-9-]{36}",job_id):
                 raise ValueError("Invalid host removal identifier.")
+            if not local_permits(config,"removal"):
+                api(config,"poll",{"removalResult":{"id":job_id,"ok":False,"detail":"Remote removal denied by local policy or non-HTTPS transport."}})
+                return
             uninstall(config, job_id)
             return
-        if reply.get("goMigration"):
+        if reply.get("goMigration") and local_permits(config,"agent-update"):
             try:
                 if migrate_to_go(config, reply["goMigration"]):
                     return
@@ -781,11 +880,9 @@ def work(config, journal_path):
             if reply.get("trivyDue") and reply.get("trivyMode") == "central":
                 collect_trivy_evidence(config)
             return
-    if not isinstance(job.get("id"),str) or not re.fullmatch(r"[a-f0-9-]{36}",job["id"]):
-        raise ValueError("Invalid job identifier.")
-    if job.get("action") not in {"linux","reboot"} or not isinstance(job.get("deadline"),(int,float)):
-        raise ValueError("Invalid job action or deadline.")
-    if "reservation" in job:
+    if not valid_job(job):
+        raise ValueError("Invalid job identity, action, package selection or deadline.")
+    if isinstance(job.get("reservation"),str) and re.fullmatch(r"[a-f0-9]{32}",job["reservation"]):
         if not entry:
             save(journal_path, {"id": job["id"], "phase": "claiming", "job": job})
         reply = api(config, "poll", {"claim": {"id": job["id"], "reservation": job["reservation"]}})
@@ -794,12 +891,14 @@ def work(config, journal_path):
             return
         if reply.get("accepted") is not True:
             raise ValueError("The server did not confirm the job reservation.")
-    elif entry:
-        raise ValueError("The job journal does not contain its reservation.")
+    else:
+        raise ValueError("The job offer does not contain a valid reservation.")
     entry = dict(id=job["id"], phase="executing")
     save(journal_path, entry)
     try:
-        if time.time() * 1000 >= job["deadline"]:
+        if not permits_job(config,job):
+            entry["result"] = result("action","Remote maintenance denied by local policy or non-HTTPS transport.")
+        elif time.time() * 1000 >= job["deadline"]:
             entry["result"] = result("action", "The start window expired before the agent could start the job.")
         elif job["action"] == "reboot" and not boot_id:
             entry["result"] = result("action", "Restart not requested because the current boot ID could not be read.")
@@ -840,6 +939,7 @@ def main():
 
 
 if __name__ == "__main__":
+    os.environ["PATH"] = SYSTEM_PATH
     openrc = sys.argv[1:] == ["--openrc"]
     try:
         if sys.argv[1:] == ["--trivy-evidence"]:

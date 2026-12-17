@@ -21,15 +21,25 @@ jobs:
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: tuf/go.mod
+          cache: false
       - name: Verify the Windows agent journal on Windows PowerShell 5.1
         shell: powershell
         run: .\scripts\windows-journal.test.ps1
-      - name: Verify Windows runtime rollback on Windows PowerShell 5.1
+      - name: Verify Windows runtime replacement is blocked on Windows PowerShell 5.1
         shell: powershell
         run: .\scripts\windows-runtime-upgrade.test.ps1
       - name: Check Windows signing policy on PowerShell 5.1
         shell: powershell
         run: .\scripts\windows-signing.test.ps1
+      - name: Verify local Windows maintenance command policy
+        shell: powershell
+        run: .\scripts\windows-command-policy.test.ps1
+      - name: Parse new deployment scripts on Windows PowerShell 5.1
+        shell: powershell
+        run: .\scripts\windows-deployment.test.ps1
       - name: Verify Windows Go job recovery
         shell: pwsh
         working-directory: agents/windows/go
@@ -45,6 +55,11 @@ jobs:
               $inventory.build -notmatch '^\d+\.\d+$' -or @($inventory.apps).Count -lt 1) {
             throw 'Windows registry inventory verification failed.'
           }
+
+      - name: Verify TUF metadata persistence on Windows
+        shell: pwsh
+        working-directory: tuf
+        run: go test ./...
 
       - name: Verify the Windows Go and PowerShell job bridge
         shell: pwsh
@@ -62,8 +77,26 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
+      - name: Test local admission and cross-compile Guard
+        run: |
+          docker run --rm --network none -v "$GITHUB_WORKSPACE/guard:/src:ro" -w /src golang:1.27.5-bookworm \
+            sh -ec 'go vet ./... && go test ./... && GOOS=windows GOARCH=amd64 go build -o /tmp/guard.exe . && GOOS=linux GOARCH=arm64 go build -o /tmp/guard .'
+      - name: Test external approval workflow
+        run: node --test scripts/locked.test.mjs
+      - name: Test and cross-compile outbound signer
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE/signer:/src:ro" -w /src golang:1.27.5-bookworm \
+            sh -ec 'go mod verify && go vet ./... && go test ./... && GOOS=windows GOARCH=amd64 go build -o /tmp/signer.exe . && GOOS=linux GOARCH=arm64 go build -o /tmp/signer .'
+
+      - name: Test TUF metadata verification and cross-compile trust tool
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE/tuf:/src:ro" -w /src golang:1.27.5-bookworm             sh -ec 'go mod verify && go vet ./... && go test ./... && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -buildvcs=false -o /tmp/tuf.exe . && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -buildvcs=false -o /tmp/tuf .'
+
       - name: Check Linux package manager integration
-        run: python3 scripts/linux-package-managers.test.py
+        run: |
+          python3 scripts/linux-package-managers.test.py
+          python3 scripts/native-route.test.py
+          python3 scripts/local-guard-policy.test.py
 
       - name: Compile Go Linux agent for supported architectures
         run: |
@@ -71,12 +104,13 @@ jobs:
           docker run --rm --network bridge \
             -v "$GITHUB_WORKSPACE/agents/go:/src:ro" -w /src \
             golang:1.27.4-bookworm \
-            sh -ec 'go test ./...'
+            sh -ec 'go mod verify && go vet ./... && go test ./...'
+          mkdir -p agents/go/build
           for arch in amd64 arm64; do
             docker run --rm --network bridge \
               -v "$GITHUB_WORKSPACE/agents/go:/src:ro" -w /src \
               golang:1.27.4-bookworm \
-              sh -ec "CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -o /tmp/patchplan-agent ."
+              sh -ec "CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -o /tmp/patchplan-agent . && cat /tmp/patchplan-agent" > "agents/go/build/patchplan-agent-linux-$arch"
           done
 
       - name: Check for sensitive files and credentials
@@ -113,7 +147,7 @@ jobs:
           npm_container audit --omit=dev --audit-level=high
           npm_container ci --omit=dev --ignore-scripts --no-audit --no-fund
           docker run --rm --network none -e PATCHPLAN_TIMEZONE=Europe/Stockholm -v "$GITHUB_WORKSPACE:/src:ro" -w /src "$base_image" \
-            node --test scripts/schedule-claim.test.mjs scripts/windows-central.test.mjs scripts/smtp.test.mjs scripts/integrations.test.mjs scripts/signing.test.mjs
+            node --test scripts/enterprise-only.test.mjs scripts/server-lock.test.mjs scripts/version-consistency.test.mjs scripts/tuf-repository.test.mjs scripts/official-trust.test.mjs scripts/schedule-claim.test.mjs scripts/windows-central.test.mjs scripts/smtp.test.mjs scripts/integrations.test.mjs scripts/signing.test.mjs scripts/release-control.test.mjs scripts/release-waves.test.mjs
           sha256sum package-lock.json
 
       - name: Build and check isolated integration service
@@ -135,12 +169,12 @@ jobs:
             --tag patchplan:ci .
           runner="patchplan-smoke-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           trap 'docker rm -f "$runner" >/dev/null 2>&1 || true' EXIT
-          export PATCHPLAN_HOME_PASSWORD="$(openssl rand -hex 24)"
+          export PATCHPLAN_GATEWAY_SECRET="$(openssl rand -hex 24)"
           docker run -d --name "$runner" --network none --read-only --cap-drop ALL \
             --security-opt no-new-privileges \
             --tmpfs /data:rw,nosuid,nodev,uid=1000,gid=1000,mode=0750 \
             --tmpfs /tmp:rw,noexec,nosuid,nodev,size=32m \
-            -e PATCHPLAN_TIMEZONE=Etc/UTC -e PATCHPLAN_SECURITY_MODE=home -e PATCHPLAN_HOME_PASSWORD patchplan:ci
+            -e PATCHPLAN_TIMEZONE=Etc/UTC -e PATCHPLAN_SECURITY_MODE=enterprise -e PATCHPLAN_ORIGIN=https://127.0.0.1:3000 -e PATCHPLAN_GATEWAY_SECRET patchplan:ci
           ready=false
           for _ in {1..30}; do
             if docker exec "$runner" node -e "fetch('http://127.0.0.1:3000/healthz',{signal:AbortSignal.timeout(2000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; then
@@ -153,8 +187,12 @@ jobs:
             docker logs "$runner"
             exit 1
           fi
+          docker exec "$runner" node scripts/export-server-policy.mjs
+          docker exec "$runner" node -e "try {require('node:fs').writeFileSync('/app/server.mjs','blocked');process.exit(1)} catch(e) {if(!['EROFS','EACCES'].includes(e.code))throw e}"
+          output=$(docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges -e PATCHPLAN_TIMEZONE=Etc/UTC patchplan:ci node --input-type=module -e "import {verifyContainer} from './server-lock.mjs'; verifyContainer()" 2>&1) && { echo "Unsafe writable deployment unexpectedly accepted"; exit 1; }
+          grep -F 'must be read-only' <<< "$output"
           docker exec "$runner" /usr/local/bin/trivy --version
-          expected_agent="Patchplan Go agent $(node -p "require('./package.json').version")"
+          expected_agent="Patchplan Go agent $(node -p "require('./package.json').agentVersion")"
           [[ "$(docker exec "$runner" /app/agents/go/build/patchplan-agent-linux-amd64 --version)" == "$expected_agent" ]]
           # The publish runner is amd64. Inspect the packaged ARM64 ELF without executing it.
           docker exec "$runner" test -x /app/agents/go/build/patchplan-agent-linux-arm64
@@ -163,7 +201,7 @@ jobs:
           docker exec "$runner" node --input-type=module -e '
             import { agentBundle, agentRuntime, windowsAgentArtifact } from "./agent-download.mjs";
             import { readFileSync } from "node:fs";
-            const {version} = JSON.parse(readFileSync("./package.json"));
+            const {agentVersion:version} = JSON.parse(readFileSync("./package.json"));
             if (JSON.stringify(windowsAgentArtifact()).length > 7500000) throw new Error("Windows runtime artifact exceeds its download limit");
             for (const bundle of [agentBundle("windows-update",version),agentRuntime("windows-update",version)]) {
               const runner = Buffer.from(bundle.files["Runner.ps1"],"base64").toString();
@@ -174,6 +212,28 @@ jobs:
           docker exec "$runner" sh -c 'test -s "$SSL_CERT_FILE"'
           docker exec "$runner" sh -c 'test -s /app/LICENSE && test -s /app/licenses/trivy/LICENSE && test -s /app/licenses/trivy/NOTICE'
           docker exec -i "$runner" node --input-type=module < scripts/container-smoke.mjs
+
+      - name: Prepare unsigned official release candidates from tested image
+        if: inputs.publish
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/official-candidates"
+          for target in linux-amd64 linux-arm64 windows-amd64; do
+            docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+              -e PATCHPLAN_TIMEZONE=Etc/UTC patchplan:ci node scripts/official-release.mjs export "$target" \
+              > "$RUNNER_TEMP/official-candidates/$target.candidate.json"
+          done
+          printf '%s\n' "$GITHUB_SHA" > "$RUNNER_TEMP/official-candidates/source-commit.txt"
+          docker image inspect patchplan:ci --format '{{.Id}}' > "$RUNNER_TEMP/official-candidates/image-id.txt"
+          (cd "$RUNNER_TEMP/official-candidates" && sha256sum *.candidate.json source-commit.txt image-id.txt > SHA256SUMS)
+      - name: Upload unsigned candidates for independent release authorization
+        if: inputs.publish
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-official-agent-candidates
+          path: ${{ runner.temp }}/official-candidates/
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Publish tested image
         id: publish

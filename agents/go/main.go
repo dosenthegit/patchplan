@@ -6,10 +6,10 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/sha256"
+	
 	"crypto/ed25519"
 	"encoding/base64"
-	"encoding/hex"
+	
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -26,6 +26,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+ "slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -35,7 +36,7 @@ import (
 
 // Keep this aligned with the application version until Go runtime releases are
 // published independently by the server.
-var version = "2.0.158"
+var version = "3.0.0"
 
 var (
 	configPath = "/etc/patchplan-agent/runner.json"
@@ -52,16 +53,22 @@ var (
 type config struct {
 	URL       string `json:"url"`
 	Token     string `json:"token"`
-	AllowHTTP bool   `json:"allowHttp"`
 	Init      string `json:"init"`
 	CAFile    string `json:"caFile"`
 	ClientCert string `json:"clientCert"`
 	ClientKey  string `json:"clientKey"`
+ Profile string `json:"profile"`
+ AllowPatchAll *bool `json:"allowPatchAll"`
+ AllowPatch *bool `json:"allowPatch"`
+ AllowReboot *bool `json:"allowReboot"`
+ AllowRemoval *bool `json:"allowRemoval"`
+ AllowAgentUpdate *bool `json:"allowAgentUpdate"`
 }
 
 type result struct {
 	State     string `json:"state"`
 	Message   string `json:"message"`
+ Code string `json:"code,omitempty"`
 	Installed string `json:"installed,omitempty"`
 	PackageOutput string `json:"packageOutput,omitempty"`
 	Reboot    bool   `json:"reboot,omitempty"`
@@ -163,6 +170,7 @@ type agent struct {
 }
 
 func main() {
+ _=os.Setenv("PATH","/usr/sbin:/usr/bin:/sbin:/bin")
 	if len(os.Args)>1 && os.Args[1]=="--version" { fmt.Println("Patchplan Go agent",version); return }
 	if len(os.Args)>1 && os.Args[1]=="--inventory" {
 		snapshot,err:=collectInventory()
@@ -194,9 +202,11 @@ func main() {
 func runMain() int {
 	syscall.Umask(0077)
 	if err := os.MkdirAll(stateDir, 0700); err != nil { fmt.Fprintln(os.Stderr,"Patchplan Go agent:",err); return 1 }
-	lock, err := os.OpenFile(filepath.Join(stateDir, "lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if st,e:=os.Lstat(stateDir);e!=nil||!st.IsDir()||st.Mode().Perm()&0077!=0||st.Sys().(*syscall.Stat_t).Uid!=0 {fmt.Fprintln(os.Stderr,"Unsafe agent state directory");return 1}
+ lock, err := os.OpenFile(filepath.Join(stateDir, "lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil { fmt.Fprintln(os.Stderr,"Patchplan Go agent:",err); return 1 }
 	defer lock.Close()
+ if st,e:=lock.Stat();e!=nil||!st.Mode().IsRegular()||st.Mode().Perm()&0077!=0||st.Sys().(*syscall.Stat_t).Uid!=0{return 1}
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil { return 0 }
 
 	cfg, err := readConfig(configPath)
@@ -221,8 +231,8 @@ func readConfig(path string) (config, error) {
 	if err != nil || u.Hostname() == "" || u.User != nil || u.Path != "" && u.Path != "/" || u.RawQuery != "" || u.Fragment != "" {
 		return c, errors.New("server URL must be an origin without credentials, path, query or fragment")
 	}
-	if u.Scheme != "https" && !(u.Scheme == "http" && (c.AllowHTTP || isLoopback(u.Hostname()))) {
-		return c, errors.New("HTTPS is required; HTTP is allowed only for explicit test mode or loopback")
+	if u.Scheme != "https" || c.ClientCert == "" || c.ClientKey == "" {
+		return c, errors.New("HTTPS and a device certificate with private key are required")
 	}
 	if !regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(c.Token) { return c, errors.New("agent token is invalid") }
 	return c, nil
@@ -248,7 +258,57 @@ func validateConfigFile(path string) error {
 	return nil
 }
 
-func isLoopback(host string) bool { ip := net.ParseIP(host); return strings.EqualFold(host, "localhost") || ip != nil && ip.IsLoopback() }
+// Only the separately provisioned guard can admit a mutating job.
+func guard(op string,j *job,profile ...string)bool{return guardCode(op,j,profile...)==""}
+func guardCode(op string,j *job,profile ...string)string{
+ const path="/usr/local/libexec/patchplan-guard"
+ for p:=path;;p=filepath.Dir(p){
+  st,e:=os.Lstat(p);if e!=nil{if p==path&&errors.Is(e,os.ErrNotExist){return "GUARD_NOT_INSTALLED"};return "GUARD_POLICY_INVALID"}
+  sys,ok:=st.Sys().(*syscall.Stat_t)
+  if !ok||sys.Uid!=0||st.Mode().Perm()&0022!=0||st.Mode()&os.ModeSymlink!=0||p==path&&!st.Mode().IsRegular()||p!=path&&!st.IsDir(){return "GUARD_POLICY_INVALID"}
+  if filepath.Dir(p)==p{break}
+ }
+ ctx,cancel:=context.WithTimeout(context.Background(),5*time.Second);defer cancel()
+ cmd:=exec.CommandContext(ctx,path,"linux",op)
+ cmd.Dir="/";cmd.Env=[]string{"LC_ALL=C"}
+ if j!=nil{
+  if len(profile)!=1{return "LOCAL_POLICY_DENIED"}
+  raw,e:=json.Marshal(map[string]any{"profile":profile[0],"id":j.ID,"action":j.Action,"deadline":j.Deadline,"packages":j.Packages,"excluded":j.Excluded})
+  if e!=nil{return "LOCAL_POLICY_DENIED"};cmd.Stdin=bytes.NewReader(raw)
+ }
+ err:=cmd.Run();if err==nil{return ""}
+ var exit *exec.ExitError
+ if errors.As(err,&exit){switch exit.ExitCode(){
+ case 10:return "GUARD_POLICY_INVALID"
+ case 11:return "INTEGRITY_CHECK_FAILED"
+ case 12:return "OUTSIDE_MAINTENANCE_WINDOW"
+ case 13:return "START_WINDOW_EXPIRED"
+ case 14:return "PATCH_NOT_ALLOWED"
+ case 15:return "BULK_PATCH_NOT_ALLOWED"
+ case 16:return "REBOOT_NOT_ALLOWED"
+ case 17:return "APPROVAL_REQUIRED"
+ case 18:return "GUARD_REPLAY_OR_RATE_LIMIT"
+ case 19:return "GUARD_PROFILE_MISMATCH"
+ }}
+ return "GUARD_DENIED"
+}
+func (c config) localDenial(o job,now int64)string{
+ if !validOffer(o){return "LOCAL_POLICY_DENIED"}
+ if now>=o.Deadline{return "START_WINDOW_EXPIRED"}
+ if !strings.HasPrefix(c.URL,"https://")||c.Profile!="managed"&&c.Profile!="restricted"{return "LOCAL_POLICY_DENIED"}
+ if !c.permits(o.Action){if o.Action=="reboot"{return "REBOOT_NOT_ALLOWED"};return "PATCH_NOT_ALLOWED"}
+ if o.Action=="linux"&&len(o.Packages)==0&&(c.AllowPatchAll==nil||!*c.AllowPatchAll){return "BULK_PATCH_NOT_ALLOWED"}
+ return ""
+}
+func (c config) permits(action string)bool{
+ if !strings.HasPrefix(c.URL,"https://") || (c.Profile!="managed"&&c.Profile!="restricted"){return false}
+ var flag *bool
+ switch action{case "linux":flag=c.AllowPatch;case "reboot":flag=c.AllowReboot;default:return false}
+ return flag!=nil&&*flag
+}
+func (c config) permitsJob(o job) bool {
+ return validOffer(o) && c.permits(o.Action) && (o.Action != "linux" || len(o.Packages)>0 || c.AllowPatchAll!=nil && *c.AllowPatchAll)
+}
 
 func newAgent(c config) (*agent, error) {
 	transport := &http.Transport{Proxy: http.ProxyFromEnvironment, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 20 * time.Second,
@@ -269,7 +329,13 @@ func newAgent(c config) (*agent, error) {
 }
 
 func (a *agent) request(ctx context.Context, endpoint string, payload any, out any) error {
-	body, err := json.Marshal(payload); if err != nil { return err }
+	if m,ok:=payload.(map[string]any); ok && endpoint=="poll" && m["agentVersion"]!=nil {
+  m["guardProfile"]="inventory";m["agentProfile"]="inventory"
+  matched:=false
+  if a.cfg.Profile=="managed"||a.cfg.Profile=="restricted"{m["agentProfile"]=a.cfg.Profile;code:=guardCode(a.cfg.Profile,nil);matched=code=="";if matched{m["guardProfile"]=a.cfg.Profile}else{m["guardStatus"]=code}}
+  m["permissions"]=map[string]any{"account":"root","patch":matched&&a.cfg.permits("linux")&&guard("patch",nil),"bulk":matched&&guard("bulk",nil)&&a.cfg.permitsJob(job{Action:"linux",Packages:[]string{}}),"reboot":matched&&a.cfg.permits("reboot")&&guard("restart",nil),"remove":a.cfg.permits("removal"),"update":a.cfg.permits("agent-update"),"tuf":tufReady()}
+ }
+ body, err := json.Marshal(payload); if err != nil { return err }
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(a.cfg.URL,"/")+"/api/runner/"+endpoint, bytes.NewReader(body)); if err != nil { return err }
 	req.Header.Set("Content-Type","application/json")
 	req.Header.Set("Authorization","Bearer "+a.cfg.Token)
@@ -298,22 +364,11 @@ func (a *agent) requestRetry(ctx context.Context, endpoint string, payload any, 
 	return last
 }
 
-func (a *agent) downloadGoBinary(architecture string) ([]byte,string,error) {
-	body,err:=json.Marshal(map[string]string{"architecture":architecture}); if err!=nil { return nil,"",err }
-	req,err:=http.NewRequestWithContext(context.Background(),http.MethodPost,strings.TrimRight(a.cfg.URL,"/")+"/api/runner/go-binary",bytes.NewReader(body)); if err!=nil { return nil,"",err }
-	req.Header.Set("Content-Type","application/json"); req.Header.Set("Authorization","Bearer "+a.cfg.Token)
-	client:=*a.client; client.Timeout=5*time.Minute
-	resp,err:=client.Do(req); if err!=nil { return nil,"",err }; defer resp.Body.Close()
-	if resp.StatusCode<200||resp.StatusCode>=300 { return nil,"",fmt.Errorf("server returned HTTP %d for the Go agent binary",resp.StatusCode) }
-	raw,err:=io.ReadAll(io.LimitReader(resp.Body,64*1024*1024+1)); if err!=nil { return nil,"",err }; if len(raw)==0||len(raw)>64*1024*1024 { return nil,"",errors.New("Go agent download is empty or exceeds the 64 MiB limit") }
-	return raw,resp.Header.Get("X-Patchplan-SHA256"),nil
-}
-
 func checkIn() error {
 	cfg,err:=readConfig(configPath); if err!=nil { return err }; a,err:=newAgent(cfg); if err!=nil { return err }
 	var reply map[string]json.RawMessage
 	err=a.request(context.Background(),"poll",map[string]any{"agentRuntime":"go","agentVersion":version,
-		"architecture":runtime.GOARCH,"checkAgentUpdate":true},&reply); if err!=nil { return err }
+		"architecture":runtime.GOARCH,"checkAgentUpdate":true,"tufReady":tufReady()},&reply); if err!=nil { return err }
 	update,ok:=reply["update"]; if !ok||string(update)!="null" { return errors.New("server did not confirm the staged Go agent version") }
 	return nil
 }
@@ -326,44 +381,32 @@ func agentChildEnvironment() []string {
 	return env
 }
 
-func (a *agent) updateRuntime(manifest map[string]json.RawMessage) error {
-	if !strings.HasPrefix(strings.ToLower(a.cfg.URL),"https://") { return errors.New("Go runtime updates require HTTPS") }
-	var offered struct { Proof releaseProof; Version string `json:"version"`; Channel string `json:"channel"`; Runtime string `json:"runtime"`; Architecture string `json:"architecture"`; SHA256 string `json:"sha256"` }
-	updateJSON,ok:=manifest["update"]; if !ok||json.Unmarshal(updateJSON,&offered)!=nil { return errors.New("server returned invalid Go agent update metadata") }
-	if offered.Channel!="linux"||offered.Runtime!="go"||offered.Architecture!=runtime.GOARCH||!versionIsNewer(offered.Version,version)||!regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(offered.SHA256) {
-		return errors.New("server returned incompatible Go agent update metadata")
-	}
-	path,err:=os.Executable(); if err!=nil { return err }; path,err=filepath.EvalSymlinks(path); if err!=nil { return errors.New("could not resolve the installed Go agent path") }
-	if path!="/usr/local/lib/patchplan-agent-go/patchplan-agent" { return errors.New("Go runtime updates require the managed Patchplan agent path") }
-	dirInfo,err:=os.Stat(filepath.Dir(path)); if err!=nil||!dirInfo.IsDir()||dirInfo.Mode().Perm()&0022!=0||dirInfo.Sys().(*syscall.Stat_t).Uid!=0 { return errors.New("Go runtime directory must be owned by root and not writable by group or others") }
-	raw,headerHash,err:=a.downloadGoBinary(offered.Architecture); if err!=nil { return err }
-	hash:=sha256.Sum256(raw); actual:=hex.EncodeToString(hash[:]); if actual!=offered.SHA256||headerHash!=offered.SHA256 { return errors.New("Go agent checksum verification failed") }
-	policy,err:=readSigningPolicy();if err!=nil{return err}
- if policy.Mode!="disabled"{
-  now:=time.Now().Unix()
-  if err=policy.verify(offered.Proof,offered.Version,runtime.GOARCH,actual,now);err!=nil{
-   if policy.denied(actual)||policy.Mode=="enforced"||policy.Mode=="transition"&&now>=policy.Deadline{return err}
-   fmt.Fprintln(os.Stderr,"Patchplan signing audit:",err)
+// The TUF policy and verifier are installed outside the agent release channel.
+const tufPolicyPath = "/etc/patchplan-agent/tuf.json"
+const tufVerifier = "/usr/local/lib/patchplan-trust/patchplan-tuf"
+func tufConfigured() bool {
+ _,err:=os.Lstat(tufPolicyPath)
+ return !errors.Is(err,os.ErrNotExist)
+}
+func tufReady() bool {
+ if !tufConfigured(){return false}
+ for _,path:=range []string{tufPolicyPath,tufVerifier}{
+  info,e:=os.Lstat(path);if e!=nil||!info.Mode().IsRegular(){return false}
+  for cur:=path;;cur=filepath.Dir(cur){
+   info,e:=os.Lstat(cur);if e!=nil||info.Mode()&os.ModeSymlink!=0||info.Mode().Perm()&0022!=0||info.Sys().(*syscall.Stat_t).Uid!=0{return false}
+   if cur==filepath.Dir(cur){break}
   }
-  current,readErr:=os.ReadFile(path);if readErr!=nil{return readErr}
-  if policy.denied(fmt.Sprintf("%x",sha256.Sum256(current))){return errors.New("rollback target is revoked; manual recovery required")}
  }
- var staged map[string]bool
-	if err=a.request(context.Background(),"go-stage",map[string]string{"architecture":offered.Architecture,"version":offered.Version,"sha256":actual},&staged); err!=nil { return err }
-	if !staged["ok"] { return errors.New("server did not approve the downloaded Go artifact") }
-	stage:=path+".new"; backup:=path+".previous"; _=os.Remove(stage)
-	file,err:=os.OpenFile(stage,os.O_CREATE|os.O_EXCL|os.O_WRONLY,0700); if err!=nil { return err }
-	if _,err=file.Write(raw); err==nil { err=file.Sync() }; closeErr:=file.Close(); if err==nil { err=closeErr }; if err!=nil { _=os.Remove(stage); return err }
-	if err=os.Chmod(stage,0755); err!=nil { _=os.Remove(stage); return err }
-	ctx,cancel:=context.WithTimeout(context.Background(),60*time.Second); defer cancel()
-	check:=exec.CommandContext(ctx,stage,"--version"); output,err:=check.Output(); if err!=nil||strings.TrimSpace(string(output))!="Patchplan Go agent "+offered.Version { _=os.Remove(stage); return errors.New("staged Go agent failed its version self-check") }
-	_ = os.Remove(backup)
-	if err=os.Link(path,backup); err!=nil { _=os.Remove(stage); return err }
-	if err=os.Rename(stage,path); err!=nil { _=os.Remove(backup); return err }
-	directory,err:=os.Open(filepath.Dir(path)); if err==nil { err=directory.Sync(); _=directory.Close() }; if err!=nil { _=os.Rename(backup,path); return err }
-	check=exec.CommandContext(ctx,path,"--check-in"); check.Dir="/"; check.Env=agentChildEnvironment()
-	if output,err=check.CombinedOutput(); err!=nil { if restoreErr:=os.Rename(backup,path); restoreErr!=nil { return fmt.Errorf("new Go agent check-in failed (%s), and rollback failed: %w",safeError(errors.New(strings.TrimSpace(string(output)))),restoreErr) }; if directory,openErr:=os.Open(filepath.Dir(path)); openErr==nil { _=directory.Sync(); _=directory.Close() }; return fmt.Errorf("new Go agent check-in failed; previous agent restored: %s",safeError(errors.New(strings.TrimSpace(string(output))))) }
-	return nil
+ return true
+}
+func verifyTUF(release string,files ...string) error {
+ if !tufConfigured(){return nil}
+ if !tufReady(){return errors.New("TUF local trust files missing or unsafe")}
+ ctx,cancel:=context.WithTimeout(context.Background(),100*time.Second);defer cancel()
+ cmd:=exec.CommandContext(ctx,tufVerifier,append([]string{"verify",tufPolicyPath,release},files...)...)
+ cmd.Env=agentChildEnvironment();cmd.Dir="/"
+ if _,err:=cmd.CombinedOutput();err!=nil{return errors.New("TUF rejected runtime; installed agent retained")}
+ return nil
 }
 
 func versionIsNewer(candidate,current string) bool {
@@ -391,26 +434,22 @@ func (a *agent) work() error {
 		resumeErr=a.resume(journalPath,pending)
 		if resumeErr==nil { return nil }
 	}
-	var updateReply map[string]json.RawMessage
-	updateCheck:=map[string]any{"agentRuntime":"go","agentVersion":version,"architecture":runtime.GOARCH,"checkAgentUpdate":true}
-	if p,e:=readSigningPolicy();e==nil{updateCheck["signingMode"]=p.Mode}else{updateCheck["signingMode"]="invalid"}
- if resumeErr!=nil { updateCheck["journalRecovery"]=true }
-	if err:=a.request(context.Background(),"poll",updateCheck,&updateReply); err!=nil {
-		if resumeErr!=nil { return errors.Join(resumeErr,err) }; return err
-	}
-	if raw,ok:=updateReply["update"]; ok&&string(raw)!="null" {
-		if err:=a.updateRuntime(updateReply); err!=nil { fmt.Fprintln(os.Stderr,"Patchplan Go agent update:",safeError(err)) } else { return nil }
-	}
-	if resumeErr!=nil { return resumeErr }
-	var reply map[string]json.RawMessage
-	payload:=map[string]any{"agentRuntime":"go","agentVersion":version,"trivyEvidence":true,"packageExceptions":true,"inventoryAttemptProtocol":true,"wantInstalledPackages":true,"wantRepoPackages":detectManager()=="apt-get","reserveJob":true,"supportsRemoval":true}
-	if journalRecovery { payload["agentRecovery"]=map[string]bool{"journalInvalid":true} }
+	if resumeErr!=nil{return resumeErr}
+ var reply map[string]json.RawMessage
+	payload:=map[string]any{"agentRuntime":"go","agentVersion":version,"trivyEvidence":true,"packageExceptions":true,"inventoryAttemptProtocol":true,"wantInstalledPackages":true,"wantRepoPackages":detectManager()=="apt-get","reserveJob":true,"supportsRemoval":false}
+	if _,err:=os.Stat("/etc/patchplan-agent/native.json");err==nil{payload["localReleaseCheck"]=true}
+ payload["tufReady"]=tufReady()
+ if p,e:=readSigningPolicy();e==nil{payload["signingMode"]=p.Mode;if tufReady()&&p.Mode=="disabled"{payload["signingMode"]="tuf"}}else{payload["signingMode"]="invalid"}
+ if journalRecovery { payload["agentRecovery"]=map[string]bool{"journalInvalid":true} }
 	if err:=a.request(context.Background(),"poll",payload,&reply); err!=nil { return err }
 	delete(payload,"agentRecovery")
 	var due bool; _=json.Unmarshal(reply["inventoryDue"],&due)
 	hasJob:=len(reply["job"])>0&&string(reply["job"])!="null"
 	hasRemoval:=len(reply["removal"])>0&&string(reply["removal"])!="null"
-	if due&&!hasJob&&!hasRemoval {
+	if !journalRecovery && !due && !hasJob && !hasRemoval && payload["localReleaseCheck"]==true && string(reply["checkLocalRelease"])=="true" {
+     if f,e:=os.OpenFile("/var/lib/patchplan-agent/release-check.request",os.O_CREATE|os.O_EXCL|os.O_WRONLY,0600);e==nil{f.Close()}
+ }
+ if due&&!hasJob&&!hasRemoval {
 		var attempt string
 		_ = json.Unmarshal(reply["inventoryAttempt"], &attempt)
 		if attempt != "" {
@@ -420,7 +459,7 @@ func (a *agent) work() error {
 			payload["inventoryAttempt"]=attempt
 		}
 		snapshot,err:=collectInventoryAsScanUser(); if err!=nil {
-			failurePayload:=map[string]any{"agentRuntime":"go","agentVersion":version,"inventoryFailure":safeError(err),"trivyEvidence":true}
+			failurePayload:=map[string]any{"agentRuntime":"go","agentVersion":version,"inventoryFailure":"Local inventory could not complete","trivyEvidence":true}
 			if attempt!="" { failurePayload["inventoryAttempt"]=attempt }
 			var failureReply map[string]json.RawMessage
 			if reportErr:=a.request(context.Background(),"poll",failurePayload,&failureReply); reportErr!=nil {
@@ -436,15 +475,15 @@ func (a *agent) work() error {
 	var removal struct { ID string `json:"id"` }
 	if raw:=reply["removal"]; len(raw)>0 && string(raw)!="null" {
 		if err:=json.Unmarshal(raw,&removal); err!=nil || !regexp.MustCompile(`^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$`).MatchString(removal.ID) { return errors.New("server returned an invalid host removal request") }
-		if err:=a.uninstall(removal.ID); err!=nil { return err }; return errAgentRemoved
-	}
-	if err:=completeLegacyMigration(a.cfg.Init); err!=nil { fmt.Fprintln(os.Stderr,"Patchplan Go migration cleanup:",safeError(err)) }
-	var trivyDue bool; _=json.Unmarshal(reply["trivyDue"],&trivyDue)
+		return errors.New("remote removal disabled")
+ }
+ var trivyDue bool; _=json.Unmarshal(reply["trivyDue"],&trivyDue)
 	var trivyMode string; _=json.Unmarshal(reply["trivyMode"],&trivyMode)
 	if trivyDue && trivyMode=="central" { if err:=a.collectTrivyEvidence(); err!=nil { return fmt.Errorf("central Trivy evidence: %w",err) } }
 	var offered *job
 	if raw:=reply["job"]; len(raw)>0 && string(raw)!="null" { var j job; if err:=json.Unmarshal(raw,&j); err!=nil { return errors.New("server returned an invalid job") }; offered=&j }
 	if offered==nil { return nil }
+ if !validOffer(*offered){return errors.New("invalid or unbounded maintenance offer")}
 	if !regexp.MustCompile(`^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$`).MatchString(offered.ID) || offered.Action!="linux" && offered.Action!="reboot" || offered.Deadline<=0 { return errors.New("server returned an invalid job identifier, action or deadline") }
 	if offered.Reservation!="" {
 		if !regexp.MustCompile(`^[a-f0-9]{32}$`).MatchString(offered.Reservation) { return errors.New("server returned an invalid job reservation") }
@@ -456,14 +495,17 @@ func (a *agent) work() error {
 	boot:=bootID()
 	entry:=journal{ID:offered.ID,Phase:"executing",Job:offered,Boot:boot,Started:time.Now().Unix()}
 	if err:=saveJournal(journalPath,entry); err!=nil { return err }
-	if time.Now().UnixMilli()>=offered.Deadline { entry.Result=result{State:"action",Message:"The start window expired before the agent could start the job."} } else if offered.Action=="reboot" && boot=="" {
+	denial:=a.cfg.localDenial(*offered,time.Now().UnixMilli())
+ if denial==""{denial=guardCode("admit",offered,a.cfg.Profile)}
+ if denial!=""{entry.Result=result{State:"action",Code:denial,Message:"Remote maintenance denied: "+denial}} else if time.Now().UnixMilli()>=offered.Deadline { entry.Result=result{State:"action",Code:"START_WINDOW_EXPIRED",Message:"The start window expired before the agent could start the job."} } else if offered.Action=="reboot" && boot=="" {
         entry.Result=result{State:"action",Message:"Restart not requested because the current boot ID could not be read."}
     } else if offered.Action=="reboot" {
 		entry.Phase="reboot"; if err:=saveJournal(journalPath,entry); err!=nil { return err }
 		cmd:=[]string{"shutdown","-r","+1","Scheduled Patchplan restart"}; if a.cfg.Init=="openrc" { cmd=[]string{"/sbin/reboot"} }
-		if _,err:=runCommand(cmd,30*time.Second); err!=nil { entry.Result=result{State:"failed",Message:"Could not schedule restart: "+safeError(err)} } else { return nil }
+		if _,err:=runCommand(cmd,30*time.Second); err!=nil { entry.Result=result{State:"failed",Code:"RESTART_FAILED",Message:"Could not schedule restart: "+safeError(err)} } else { return nil }
 	} else {
 		entry.Result=applyUpdates(offered.Packages,offered.Excluded)
+        if entry.Result.State=="failed"&&entry.Result.Code==""{entry.Result.Code="LOCAL_OPERATION_FAILED"}
 	}
 	entry.Phase="result"
 	if err:=saveJournal(journalPath,entry); err!=nil { return err }
@@ -480,40 +522,6 @@ func quarantineJournal(path string) error {
 	if err:=os.Rename(path,archived); err!=nil { return err }
 	directory,err:=os.Open(filepath.Dir(path)); if err!=nil { return err }
 	err=directory.Sync(); closeErr:=directory.Close(); if err!=nil { return err }; return closeErr
-}
-
-// completeLegacyMigration is called only after the new agent has completed a
-// normal authenticated poll (and any due inventory was accepted by Patchplan).
-// The rollback watchdog is retired before deleting the legacy runtime.
-func completeLegacyMigration(init string) error {
-	pending:=filepath.Join(stateDir,"go-migration.pending")
-	if _,err:=os.Lstat(pending); errors.Is(err,os.ErrNotExist) { return nil } else if err!=nil { return err }
-	healthy:=filepath.Join(stateDir,"go-migration.healthy")
-	tmp:=healthy+".new"
-	if err:=os.WriteFile(tmp,[]byte(strconv.FormatInt(time.Now().Unix(),10)+"\n"),0600); err!=nil { return err }
-	if err:=os.Rename(tmp,healthy); err!=nil { _=os.Remove(tmp); return err }
-	if init=="openrc" {
-		_,_=runCommand([]string{"rc-service","patchplan-agent-go-rollback","stop"},30*time.Second)
-		_,_=runCommand([]string{"rc-update","del","patchplan-agent-go-rollback","default"},30*time.Second)
-		for _,path:=range []string{"/etc/init.d/patchplan-agent-go-rollback","/usr/local/lib/patchplan-agent-go/rollback-check-openrc","/usr/local/lib/patchplan-agent-go/patchplan-agent-go-rollback-openrc.sh"} { _=os.Remove(path) }
-		_,_=runCommand([]string{"rc-update","del","patchplan-agent","default"},30*time.Second)
-		_ = os.Remove("/etc/init.d/patchplan-agent")
-	} else if init=="systemd" {
-		_,_=runCommand([]string{"systemctl","disable","--now","patchplan-agent-go-rollback.timer"},30*time.Second)
-		for _,name:=range []string{"patchplan-agent-go-rollback.timer","patchplan-agent-go-rollback.service","patchplan-agent.timer","patchplan-agent.service"} { _=os.Remove(filepath.Join("/etc/systemd/system",name)) }
-		_,_=runCommand([]string{"systemctl","daemon-reload"},30*time.Second)
-	} else { return errors.New("unsupported service manager during migration cleanup") }
-	legacy:="/usr/local/lib/patchplan-agent"
-	if info,err:=os.Lstat(legacy); err==nil {
-		stat,ok:=info.Sys().(*syscall.Stat_t)
-		if !info.IsDir()||info.Mode()&os.ModeSymlink!=0||!ok||stat.Uid!=0 { return errors.New("refusing to remove an unexpected legacy agent directory") }
-		if err=os.RemoveAll(legacy); err!=nil { return err }
-	} else if !errors.Is(err,os.ErrNotExist) { return err }
-	goDir:="/usr/local/lib/patchplan-agent-go"
-	for _,name:=range []string{"patchplan-agent-go-rollback.sh","patchplan-agent-go-rollback-openrc.sh","rollback-check","rollback-check-openrc"} { _=os.Remove(filepath.Join(goDir,name)) }
-	_ = os.Remove(healthy)
-	_ = os.Remove(pending)
-	return nil
 }
 
 func collectInventoryAsScanUser() (inventory,error) {
@@ -560,11 +568,7 @@ func ensureScanExecutable(executable string) error {
 		if !ok || stat.Uid != 0 || !expectedType || mode&(os.ModeSetuid|os.ModeSetgid|0022) != 0 {
 			return fmt.Errorf("unsafe ownership, type or permissions on inventory runtime path %s", path)
 		}
-		if mode.Perm()&0001 == 0 {
-			if err := os.Chmod(path, mode.Perm()|0001); err != nil {
-				return fmt.Errorf("allow inventory account to execute the managed agent at %s: %w", path, err)
-			}
-		}
+		if mode.Perm()&0001 == 0 {return errors.New("administrator must restore executable permissions")}
 	}
 	return nil
 }
@@ -645,42 +649,6 @@ func (a *agent) collectTrivyEvidence() error {
 	}
 }
 
-func (a *agent) uninstall(requestID string) error {
-	ok:=true; detail:=""
-	cleanup:=func() error {
-		if a.cfg.Init=="openrc" {
-			for _,name:=range []string{"patchplan-agent-go-rollback","patchplan-agent-go","patchplan-agent"} {
-				_,_=runCommand([]string{"rc-service",name,"stop"},30*time.Second)
-				_,_=runCommand([]string{"rc-update","del",name,"default"},30*time.Second)
-				if err:=os.Remove("/etc/init.d/"+name); err!=nil&&!errors.Is(err,os.ErrNotExist) { return err }
-			}
-		} else {
-			for _,name:=range []string{"patchplan-agent-go-rollback.timer","patchplan-agent-go-rollback.service","patchplan-agent-go.timer","patchplan-agent.timer"} { _,_=runCommand([]string{"systemctl","disable","--now",name},30*time.Second) }
-			for _,name:=range []string{"patchplan-agent-go-rollback.timer","patchplan-agent-go-rollback.service","patchplan-agent-go.timer","patchplan-agent-go.service","patchplan-agent.timer","patchplan-agent.service"} {
-				if err:=os.Remove(filepath.Join("/etc/systemd/system",name)); err!=nil&&!errors.Is(err,os.ErrNotExist) { return err }
-			}
-			if _,err:=runCommand([]string{"systemctl","daemon-reload"},30*time.Second); err!=nil { return err }
-		}
-		for _,dir:=range []string{"/usr/local/lib/patchplan-agent-go","/usr/local/lib/patchplan-agent"} {
-			if info,err:=os.Lstat(dir); err==nil { if !info.IsDir()||info.Mode()&os.ModeSymlink!=0 { return fmt.Errorf("refusing to remove unexpected path %s",dir) }; if err=os.RemoveAll(dir); err!=nil { return err } }
-		}
-		for _,path:=range []string{configPath,filepath.Join(stateDir,"pending.json"),filepath.Join(stateDir,"go-migration.pending"),filepath.Join(stateDir,"go-migration.healthy"),filepath.Join(stateDir,"go-migration.healthy.new"),filepath.Join(stateDir,"lock"),filepath.Join(stateDir,"manage-trivy"),"/var/log/patchplan-agent.log","/var/log/patchplan-agent-go.log"} {
-			if err:=os.Remove(path); err!=nil&&!errors.Is(err,os.ErrNotExist) { return err }
-		}
-		if _,err:=os.Stat(filepath.Join(stateDir,"owns-scan-account")); err==nil {
-			if _,lookupErr:=user.Lookup("patchplan-scan"); lookupErr==nil { if _,err=runCommand([]string{"userdel","patchplan-scan"},30*time.Second); err!=nil { return err } }
-			_ = os.Remove(filepath.Join(stateDir,"owns-scan-account"))
-		}
-		for _,dir:=range []string{stateDir,filepath.Dir(configPath)} { if err:=os.Remove(dir); err!=nil&&!errors.Is(err,os.ErrNotExist)&&!errors.Is(err,syscall.ENOTEMPTY) { return err } }
-		return nil
-	}
-	if err:=cleanup(); err!=nil { ok=false; detail="Local agent removal failed ("+safeError(err)+")." }
-	var response map[string]any
-	err:=a.request(context.Background(),"poll",map[string]any{"removalResult":map[string]any{"id":requestID,"ok":ok,"detail":detail}},&response)
-	if err!=nil && ok { return fmt.Errorf("agent was removed locally but server acknowledgement failed: %w",err) }
-	return err
-}
-
 func collectEvidence() (packageEvidence,error) {
 	e:=packageEvidence{State:"complete",Packages:[][]string{}}
 	release,err:=os.ReadFile("/etc/os-release"); if err!=nil { return e,err }
@@ -735,8 +703,10 @@ func (a *agent) resume(path string, entry journal) error {
 }
 
 func (a *agent) deliver(path string,e journal) error {
-	var ack map[string]bool
-	p:=map[string]any{"id":e.ID,"state":e.Result.State,"message":e.Result.Message,"installed":e.Result.Installed,"packageOutput":e.Result.PackageOutput,"reboot":e.Result.Reboot}
+	// Keep the most recent full result in the private state directory after ACK.
+ if err:=saveJournal(filepath.Join(filepath.Dir(path),"last-result.json"),e);err!=nil{return fmt.Errorf("persist protected result: %w",err)}
+ var ack map[string]bool
+	p:=map[string]any{"id":e.ID,"state":e.Result.State,"code":e.Result.Code,"message":"Local result: "+e.Result.State+" (see protected host logs for details)","installed":e.Result.Installed,"packageOutput":"","reboot":e.Result.Reboot}
 	var err error
 	for i:=0;i<5;i++ { ack=nil; err=a.request(context.Background(),"report",p,&ack); if err==nil&&ack["ok"] { return os.Remove(path) }; if err==nil { err=errors.New("server did not acknowledge the job result") }; time.Sleep(time.Duration(i+1)*time.Second) }
 	return fmt.Errorf("could not deliver job result; it remains journaled: %w",err)
@@ -744,7 +714,7 @@ func (a *agent) deliver(path string,e journal) error {
 
 func saveJournal(path string,j journal) error {
 	b,err:=json.Marshal(j); if err!=nil { return err }
-	tmp:=path+".tmp"; f,err:=os.OpenFile(tmp,os.O_CREATE|os.O_TRUNC|os.O_WRONLY,0600); if err!=nil { return err }
+	tmp:=path+".tmp"; f,err:=os.OpenFile(tmp,os.O_CREATE|os.O_TRUNC|os.O_WRONLY|syscall.O_NOFOLLOW,0600); if err!=nil { return err }
 	if _,err=f.Write(b); err==nil { err=f.Sync() }; cerr:=f.Close(); if err==nil { err=cerr }; if err!=nil { _=os.Remove(tmp); return err }
 	if err=os.Rename(tmp,path); err!=nil { return err }; d,err:=os.Open(filepath.Dir(path)); if err==nil { err=d.Sync(); _=d.Close() }; return err
 }
@@ -753,12 +723,80 @@ func runCommand(args []string, timeout time.Duration) (string,error) {
 	return runCommandEnv(args,timeout,nil)
 }
 
+func safePatchPackage(s string)bool{return packageRE.MatchString(s)&&!strings.HasSuffix(s,"+")&&!strings.HasSuffix(s,"-")&&!strings.HasSuffix(s,":")}
+func validOffer(o job)bool{
+ if o.Action=="reboot"{return len(o.Packages)==0&&len(o.Excluded)==0}
+ if o.Action!="linux"||o.Packages==nil||len(o.Packages)>50||len(o.Excluded)>2500{return false}
+ for _,v:=range append(append([]string{},o.Packages...),o.Excluded...){if !safePatchPackage(v){return false}}
+ return true
+}
+func packageArgs(args []string,limit int,patch bool)bool{
+ if len(args)>limit{return false}
+ for _,name:=range args{if patch&&!safePatchPackage(name)||!patch&&!packageRE.MatchString(name){return false}}
+ return true
+}
+func authorizedCommand(argv []string)bool{
+ if len(argv)==0{return false}
+ n,a:=argv[0],argv[1:]
+ eq:=func(v ...string)bool{return slices.Equal(a,v)}
+ prefix:=func(v ...string)bool{return len(a)>=len(v)&&slices.Equal(a[:len(v)],v)}
+ switch n{
+ case "uname":return eq("-m")||eq("-r")
+ case "ip":return eq("-j","address","show","up")
+ case "systemd-detect-virt":return eq("--container")
+ case "needs-restarting":return eq("-r")
+ case "shutdown":return eq("-r","+1","Scheduled Patchplan restart")
+ case "/sbin/reboot":return eq()
+ case "dpkg-query":return eq("-W","-f=${db:Status-Abbrev}\t${binary:Package}\t${Version}\t${Architecture}\t${Maintainer}\n")||eq("-W","-f=${db:Status-Status}\t${Package}\t${Version}\t${Architecture}\t${source:Package}\t${source:Version}\n")
+ case "rpm":return eq("-qa","--qf","%{NAME}.%{ARCH}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\t%{ARCH}\t%{VENDOR}\n")||eq("-qa","--qf","%{NAME}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\t%{ARCH}\t%{SOURCERPM}\n")
+ case "apt":return eq("list","--upgradable")
+ case "apt-cache":return prefix("policy")&&packageArgs(a[1:],200,false)
+ case "apt-get":
+  if eq("-o","APT::Update::Error-Mode=any","-o","Acquire::Retries=0","update")||eq("-o","APT::Update::Error-Mode=any","-o","Acquire::Retries=1","-o","Acquire::http::Timeout=15","-o","Acquire::https::Timeout=15","update"){return true}
+  if len(a)>=2&&a[0]=="-o"&&regexp.MustCompile(`^Dir::Etc::preferences=/tmp/patchplan-apt-pins-[0-9]+$`).MatchString(a[1]){a=a[2:]}
+  if !prefix("-y","-o","Dpkg::Options::=--force-confold","--no-remove"){return false};a=a[4:]
+  return eq("upgrade")||prefix("--only-upgrade","install","--")&&len(a)>3&&packageArgs(a[3:],50,true)
+ case "apk":
+  if eq("update")||eq("--no-network","version","-v")||eq("info","-W","/boot"){return true}
+  return eq("upgrade")||prefix("upgrade","--")&&len(a)>2&&packageArgs(a[2:],50,true)||prefix("upgrade","--no-self-upgrade","--ignore","--")&&len(a)>4&&packageArgs(a[4:],20000,true)
+ case "zypper":
+  return eq("--non-interactive","refresh")||eq("--non-interactive","--no-refresh","--xmlout","list-updates")||eq("--non-interactive","--no-refresh","--xmlout","repos","--uri")||
+   prefix("--non-interactive","--no-refresh","update")&&packageArgs(a[3:],50,true)
+ case "dnf","dnf5":
+  if eq("-q","--setopt=timeout=15","--setopt=retries=1","--refresh","makecache")||eq("-q","repolist","--all")||eq("-q","repo","list","--all"){return true}
+  check:="check-update";if n=="dnf5"{check="check-upgrade"}
+  if eq("-q","--setopt=timeout=15","--setopt=retries=1",check)||eq("-q","--setopt=timeout=15","--setopt=retries=1",check,"--security"){return true}
+  if prefix("-q","repoquery","--available","--latest-limit=1","--queryformat","%{name}.%{arch}\t%{evr}"){return len(a)>6&&packageArgs(a[6:],200,false)}
+  filters:=0
+  for len(a)>0&&strings.HasPrefix(a[0],"--exclude="){if !safePatchPackage(strings.TrimPrefix(a[0],"--exclude=")){return false};a=a[1:];filters++}
+  return filters<=2500&&prefix("-y","--refresh","upgrade")&&packageArgs(a[3:],50,true)
+ }
+ return false
+}
+func trustedCommand(name string)(string,error){
+ // Resolve only distro paths, not PATH, and reject user-writable targets or parents.
+ paths:=[]string{name}
+ if !filepath.IsAbs(name){paths=nil;for _,base:=range []string{"/usr/sbin","/usr/bin","/sbin","/bin"}{paths=append(paths,filepath.Join(base,name))}}
+ for _,p:=range paths{
+  resolved,e:=filepath.EvalSymlinks(p);if e!=nil{continue}
+  safe:=true
+  for cur:=resolved;;cur=filepath.Dir(cur){
+   f,e:=os.Stat(cur);if e!=nil||f.Mode().Perm()&0022!=0||f.Sys().(*syscall.Stat_t).Uid!=0||(cur==resolved&&(!f.Mode().IsRegular()||f.Mode().Perm()&0111==0)){safe=false;break}
+   if cur==filepath.Dir(cur){break}
+  }
+  if safe{return resolved,nil}
+ }
+ return "",errors.New("approved executable unavailable or unsafe")
+}
 func runCommandEnv(args []string, timeout time.Duration, extra map[string]string) (string,error) {
-	if len(args)==0 { return "",errors.New("empty command") }
+ if !authorizedCommand(args){return "",errors.New("command rejected by the local agent allowlist")}
+ executable,err:=trustedCommand(args[0]);if err!=nil{return "",err}
+ for key,value:=range extra{if key!="ZYPP_CONF"||args[0]!="zypper"||!regexp.MustCompile(`^/tmp/patchplan-zypper-locks-[0-9]+/zypp\.conf$`).MatchString(value){return "",errors.New("command environment rejected")}}
 	ctx,cancel:=context.WithTimeout(context.Background(),timeout); defer cancel()
-	cmd:=exec.CommandContext(ctx,args[0],args[1:]...); cmd.Stdin=nil; cmd.Dir="/"
+	cmd:=exec.CommandContext(ctx,executable,args[1:]...); cmd.Args[0]=args[0]; cmd.Stdin=nil; cmd.Dir="/"
 	environment:=map[string]string{}
-	for _,entry:=range os.Environ() { key,value,ok:=strings.Cut(entry,"="); if ok { environment[key]=value } }
+	for _,entry:=range agentChildEnvironment() { key,value,ok:=strings.Cut(entry,"="); if ok { environment[key]=value } }
+ if os.Geteuid()!=0{for _,key:=range []string{"HOME","TMPDIR","XDG_CACHE_HOME"}{if value:=os.Getenv(key);value!=""{environment[key]=value}}}else{environment["HOME"]="/root"}
 	environment["LC_ALL"]="C"; environment["DEBIAN_FRONTEND"]="noninteractive"
 	for key,value:=range extra { environment[key]=value }
 	keys:=make([]string,0,len(environment)); for key:=range environment { keys=append(keys,key) }; sort.Strings(keys)
@@ -845,11 +883,20 @@ func replaceZypperSetting(config,key,value string) string {
 }
 
 func applyUpdates(names,excluded []string) result {
-	if len(names)>50 { return result{State:"failed",Message:"The server sent too many package names."} }
-	for _,n:=range append(append([]string{},names...),excluded...) { if !packageRE.MatchString(n) { return result{State:"failed",Message:"The server sent an invalid package name."} } }
-	manager:=detectManager(); if manager=="" { return result{State:"failed",Message:"This Linux distribution or package manager is unsupported."} }
+	if names==nil || len(names)>50 || len(excluded)>2500 { return result{State:"failed",Message:"The server sent too many package names."} }
+	for _,n:=range append(append([]string{},names...),excluded...) { if !safePatchPackage(n) { return result{State:"failed",Message:"The server sent an invalid or ambiguous package name."} } }
+	if len(names)>0{
+  snap,scanErr:=collectInventoryAsScanUser()
+  if scanErr!=nil||snap.UpdateState!="ok"{return result{State:"action",Message:"Local update inventory unavailable."}}
+  for _,n:=range names{
+   found:=false
+   for _,u:=range snap.Updates{if (u.ID==n||u.Name==n)&&u.Candidate!=""&&u.Candidate!=u.Current{found=true;break}}
+   if !found{return result{State:"action",Message:"No matching local update offer."}}
+  }
+ }
+ manager:=detectManager(); if manager=="" { return result{State:"failed",Message:"This Linux distribution or package manager is unsupported."} }
 	installed,err:=installedVersions(manager); if err!=nil || len(installed)==0 { return result{State:"failed",Message:"Could not read the installed package database."} }
-	known:=map[string]bool{}; for n:=range installed { known[n]=true; known[strings.Split(n,":")[0]]=true; if i:=strings.LastIndex(n,"."); i>0 { known[n[:i]]=true } }
+	known:=map[string]bool{}; for n:=range installed { known[n]=true; if manager=="apt-get"{known[strings.Split(n,":")[0]]=true}; if manager=="dnf"||manager=="dnf5"||manager=="zypper"{if i:=strings.LastIndex(n,".");i>0{known[n[:i]]=true}} }
 	var missing []string; for _,n:=range names { if !known[n] { missing=append(missing,n) } }; if len(missing)>0 { return result{State:"action",Message:"Packages are not installed or could not be identified: "+strings.Join(missing,", ")} }
 	switch manager {
 	case "apt-get":
@@ -1014,10 +1061,9 @@ func rebootRequired(manager string) bool {
 	for _,path:=range []string{"/run/reboot-required","/run/reboot-needed"} { if _,err:=os.Stat(path); err==nil { return true } }
 	if manager=="apk" { out,err:=runCommand([]string{"apk","info","-W","/boot"},10*time.Second); return err==nil&&strings.Contains(out,"linux-") }
 	if manager=="dnf"||manager=="dnf5"||manager=="zypper" {
-		if _,err:=exec.LookPath("needs-restarting"); err==nil {
-			ctx,cancel:=context.WithTimeout(context.Background(),15*time.Second); defer cancel()
-			cmd:=exec.CommandContext(ctx,"needs-restarting","-r"); err=cmd.Run()
-			if err==nil||ctx.Err()!=nil { return false }
+		if _,err:=trustedCommand("needs-restarting"); err==nil {
+   _,err=runCommand([]string{"needs-restarting","-r"},15*time.Second)
+   if err==nil {return false}
 			var exit *exec.ExitError
 			return errors.As(err,&exit)&&exit.ExitCode()==1
 		}

@@ -1,0 +1,20 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Patchplan Agent Release" Manufacturer="Patchplan" Version="$(var.Version)" UpgradeCode="0A23EE52-94DB-4E10-AA07-5B0E78080297" Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer release is installed." />
+    <Property Id="PPORIGIN" Value="github" Secure="yes" />
+    <Property Id="PPLOCK" Secure="yes">
+      <RegistrySearch Id="ExistingRoute" Root="HKLM" Key="Software\Patchplan\Native" Name="Origin" Type="raw" Bitness="always64" />
+    </Property>
+    <Launch Condition='Installed OR ((PPORIGIN="github" OR PPORIGIN="winget") AND (NOT PPLOCK OR PPLOCK=PPORIGIN))' Message="Use the original installation route." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="ReleaseDir" Name="Patchplan Release">
+        <Component Id="ReleasePacket" Guid="16D2AC08-9753-466C-8E0C-0142723E4F7E">
+          <RegistryValue Root="HKLM" Key="Software\Patchplan\Native" Name="Origin" Type="string" Value="[PPORIGIN]" />
+          <File Source="$(var.Packet)" Name="release.packet.json" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="Release"><ComponentRef Id="ReleasePacket" /></Feature>
+  </Package>
+</Wix>

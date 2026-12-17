@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 
 const base = 'http://127.0.0.1:3000';
 const unauthenticated = (path,options) => fetch(base+path,{...options,redirect:'manual',signal:AbortSignal.timeout(6000)});
-let cookie;
-const fetchLocal = (path,options={}) => unauthenticated(path,{...options,headers:{Cookie:cookie,...options.headers}});
+const gateway={'x-patchplan-gateway':process.env.PATCHPLAN_GATEWAY_SECRET,'x-patchplan-user':'ci','x-patchplan-role':'admin'};
+const fetchLocal=(path,options={})=>unauthenticated(path,{...options,headers:{...gateway,...options.headers}});
 async function json(path) {
   const res = await fetchLocal(path);
   assert.equal(res.status,200,path);
@@ -12,37 +12,27 @@ async function json(path) {
 
 assert.equal(process.getuid(),1000,'The container must run as the unprivileged Node user');
 assert.equal((await unauthenticated('/healthz')).status,204);
-assert.equal((await unauthenticated('/')).headers.get('location'),'/login?next=%2F');
-const loginPage = await unauthenticated('/login');
-assert.match(await loginPage.text(),/Sign in/);
-assert.equal(loginPage.headers.get('referrer-policy'),'same-origin',
-  'Browser form submission must include the same-origin Origin header');
-for (const path of ['/api/workspace','/api/demo/overview','/api/schedule/agent-bootstrap/Get-PatchplanAgent.sh']) {
-  assert.equal((await unauthenticated(path)).status,401);
-}
-const signIn = (origin,password,next) => unauthenticated('/login',{method:'POST',headers:{Origin:origin},
-  body:new URLSearchParams({username:'admin',password,next})});
-assert.equal((await signIn('https://invalid.example','incorrect','/')).status,403);
-assert.equal((await signIn(base,'incorrect','/')).status,401);
-const login = await signIn(base,process.env.PATCHPLAN_HOME_PASSWORD,'/ignored/%2e%2e//invalid.example');
-assert.equal(login.status,303);
-assert.equal(login.headers.get('location'),'/');
-const session = login.headers.get('set-cookie');
-assert.match(session,/HttpOnly; SameSite=Strict/);
-cookie = session.split(';')[0];
-assert.match(await (await fetchLocal('/')).text(),/<body data-home-sign-in/);
+assert.equal((await unauthenticated('/')).status,403);
+assert.equal((await unauthenticated('/api/workspace')).status,403);
+assert.equal((await unauthenticated('/api/security',{headers:{'x-patchplan-gateway':gateway['x-patchplan-gateway']}})).status,401);
+assert.equal((await fetchLocal('/')).status,200);
 const security = await json('/api/security');
-assert.equal(security.mode,'home');
-assert.equal(security.enterprise,false);
+assert.equal(security.mode,'enterprise');
+assert.equal(security.enterprise,true);
 assert.equal(security.role,'admin');
+assert.equal(security.serverPolicyLocked,true);
+const initialPolicy=await json('/api/schedule/operations');
+assert.equal(initialPolicy.policy.locked,true);
+assert.equal(initialPolicy.serverLock.policyLocked,true);
+assert.equal((await fetchLocal('/api/schedule/operations',{method:'POST',headers:{Origin:process.env.PATCHPLAN_ORIGIN,'Content-Type':'application/json'},body:JSON.stringify({...initialPolicy.policy,restrict:!initialPolicy.policy.restrict})})).status,403);
 assert.deepEqual(await json('/api/schedule/rollout'),{statuses:[],rebootRequired:[]});
 const bootstrap = await fetchLocal('/api/schedule/agent-bootstrap/Get-PatchplanAgent.sh');
-assert.equal(bootstrap.status,200);
-assert.equal(bootstrap.headers.get('content-disposition'),'attachment; filename="Get-PatchplanAgent.sh"');
-const linuxScript = await bootstrap.text();
-assert.match(linuxScript,/\/api\/runner\/download/);
-assert.equal(await (await fetchLocal('/api/schedule/agent-bootstrap?channel=linux')).text(),linuxScript);
-assert.equal((await fetchLocal('/api/runner/download',{method:'POST'})).status,403);
+assert.equal(bootstrap.status,403);
+assert.equal((await fetchLocal('/api/schedule/agent-bootstrap?channel=linux')).status,403);
+assert.equal(security.agentTrustProvider,'official');
+assert.equal((await json('/api/schedule/signing')).configured,false);
+for (const path of ['download','go-binary','go-stage'])assert.equal((await fetchLocal('/api/runner/'+path,{method:'POST'})).status,401);
+assert.equal((await fetchLocal('/api/runner/enroll',{method:'POST'})).status,401);
 assert.equal((await json('/api/demo/overview')).stats.total,24);
 const inventory = await json('/api/demo/inventory');
 assert.equal(inventory.hosts.length,24);
@@ -71,24 +61,25 @@ for (const kind of ['patch','vulnerabilities','winget','package-inventory']) {
   await checkPdf('/api/demo/reports/pdf?kind='+kind);
 }
 assert.equal((await fetchLocal('/api/demo/reports/pdf',{method:'POST'})).status,405);
-assert.equal((await unauthenticated('/api/runner/poll',{method:'POST'})).status,401);
+assert.equal((await unauthenticated('/api/runner/poll',{method:'POST'})).status,403);
 assert.equal((await fetchLocal('/api/workspace',{
   method:'PUT',headers:{'Content-Type':'application/json',Origin:'https://example.invalid'},body:'{}'
 })).status,403);
-const data={hosts:[],guide:[],runs:[],history:[]};
+const data={hosts:[],guide:[],runs:[],history:[],threshold:48};
 const host={id:'a',name:'test',site:'QA',env:'Test',group:'Ops',os:'Linux'};
 for (const duplicate of [{...host,id:'b',name:'TEST'},{...host,name:'other'}]) {
   const invalid={...data,hosts:[host,duplicate]};
   assert.equal((await fetchLocal('/api/workspace',{
-    method:'PUT',headers:{'Content-Type':'application/json',Origin:base},body:JSON.stringify({revision:0,data:invalid})
+    method:'PUT',headers:{'Content-Type':'application/json',Origin:process.env.PATCHPLAN_ORIGIN},body:JSON.stringify({revision:0,data:invalid})
   })).status,400);
 }
 assert.equal((await fetchLocal('/api/workspace',{
-  method:'PUT',headers:{'Content-Type':'application/json',Origin:base},body:JSON.stringify({revision:0,data})
+  method:'PUT',headers:{'Content-Type':'application/json',Origin:process.env.PATCHPLAN_ORIGIN},body:JSON.stringify({revision:0,data})
 })).status,200);
 assert.deepEqual((await json('/api/workspace')).data,data);
+assert.equal((await fetchLocal('/api/workspace',{method:'PUT',headers:{Origin:process.env.PATCHPLAN_ORIGIN,'Content-Type':'application/json'},body:JSON.stringify({revision:1,data:{...data,threshold:99}})})).status,403);
 const reportPost=(path,payload)=>fetchLocal('/api/reports'+path,{method:'POST',
-  headers:{Origin:base,'Content-Type':'application/json'},body:JSON.stringify(payload)});
+  headers:{Origin:process.env.PATCHPLAN_ORIGIN,'Content-Type':'application/json'},body:JSON.stringify(payload)});
 const definition={name:'Local test',days:7,recipients:['ops@example.invalid']};
 const created=await reportPost('',definition);
 assert.equal(created.status,200);
@@ -108,7 +99,4 @@ for (const kind of ['vulnerabilities','winget','package-inventory']) {
   if (kind==='winget') assert.equal(report.scope.os,'Windows');
   await checkPdf('/api/reports/pdf?id='+id);
 }
-const logout=await fetchLocal('/logout',{method:'POST',headers:{Origin:base}});
-assert.equal(logout.status,303);
-assert.equal((await fetchLocal('/api/workspace')).status,401);
-console.log('Home login, logout, SQLite writes, demo reports and request isolation passed.');
+console.log('Enterprise gateway, SQLite writes, demo reports and request isolation passed.');

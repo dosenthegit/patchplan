@@ -1,0 +1,17 @@
+services:
+  workspace:
+    environment:
+      PATCHPLAN_OFFICIAL_TRUST_POLICY_FILE: /run/patchplan/official-policy.json
+    volumes:
+      - type: bind
+        source: ${PATCHPLAN_OFFICIAL_POLICY:?Set the independently provisioned public policy path}
+        target: /run/patchplan/official-policy.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${PATCHPLAN_OFFICIAL_RELEASES:?Set the public signed release metadata directory}
+        target: /run/patchplan/official-releases
+        read_only: true
+        bind:
+          create_host_path: false

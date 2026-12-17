@@ -8,7 +8,7 @@ case "$(uname -m)" in
 esac
 
 cd "$(dirname "$0")"
-patchplan_version=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' ../../package.json)
+patchplan_version=$(sed -n 's/.*"agentVersion"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' ../../package.json)
 [ -n "$patchplan_version" ] || { echo 'Could not read the Patchplan version from package.json.' >&2; exit 2; }
 go test ./...
 mkdir -p build

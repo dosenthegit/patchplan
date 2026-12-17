@@ -26,3 +26,11 @@ updates:
       day: monday
       time: '02:17'
       timezone: Europe/Stockholm
+
+  - package-ecosystem: gomod
+    directory: /tuf
+    schedule:
+      interval: weekly
+      day: monday
+      time: '02:17'
+      timezone: Europe/Stockholm

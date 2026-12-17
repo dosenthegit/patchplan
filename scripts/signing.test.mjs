@@ -39,7 +39,7 @@ test('Host-specific policy, explicit role checks and no unsigned fallback in enf
  writeFileSync(f,JSON.stringify({profile:'default',keys:[],mode:'disabled',profiles:[{...policy,hosts:['one'],mode:'enforced',importers:['alice'],approvers:['bob']}]}));
  const s=signing(new DatabaseSync(':memory:'),version,f);
  assert.equal(s.strict('one'),true);
- assert.equal(s.strict('two'),false);
+ assert.equal(s.strict('two'),true);
  assert.throws(()=>s.api('import',{profile:'lab'},'bob'),/manager/);
  assert.throws(()=>s.api('publish',{profile:'lab'},'alice'),/approver/);
  assert.throws(()=>s.api('status',{profile:'unknown'},'bob'),/Unknown profile/);

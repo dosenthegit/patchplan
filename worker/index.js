@@ -12,15 +12,15 @@ export default {
     if (url.pathname !== '/api/workspace') {
       const file = assets[url.pathname];
       if (!file || !['HEAD', 'GET'].includes(request.method)) return new Response('Page not found', { status: 404, headers });
-      const body = env.homeSignIn && file.type.startsWith('text/html')
-        ? file.body.replace('<body','<body data-home-sign-in')
-        : file.body;
+      const body = file.body;
       return new Response(request.method === 'HEAD' ? null : body, { headers: { ...headers, 'Content-Type': file.type } });
     }
     try {
       if (request.method === 'GET') {
         const row = await env.DB.prepare('SELECT revision, payload FROM rollout_workspace WHERE id = 1').first();
-        return json(row ? { revision: row.revision, data: JSON.parse(row.payload) } : { revision: 0, data: null });
+        const data=row?JSON.parse(row.payload):null;
+        if(data&&env.contactThreshold!=null)data.threshold=env.contactThreshold;
+        return json(row ? { revision: row.revision, data } : { revision: 0, data: null, contactThreshold:env.contactThreshold });
       }
       if (request.method !== 'PUT') return json({ message: 'Method not allowed.' }, 405);
       if (request.headers.get('Origin') !== url.origin || !request.headers.get('Content-Type')?.startsWith('application/json')) {
@@ -34,6 +34,10 @@ export default {
       if (!Number.isSafeInteger(revision) || revision < 0 || !data || !Array.isArray(data.hosts) ||
           !Array.isArray(data.runs) || !Array.isArray(data.history) || !Array.isArray(data.guide)) {
         return json({ message: 'Invalid workspace format.' }, 400);
+      }
+      if(env.contactThreshold!=null){
+        if(data.threshold!=null&&data.threshold!==env.contactThreshold)return json({message:'Contact threshold is deployment-managed.'},403);
+        data.threshold=env.contactThreshold;
       }
       const ids=new Set(), identities=new Set();
       for (const host of data.hosts) {

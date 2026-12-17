@@ -1,0 +1,50 @@
+name: Protected native agent packages
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  package:
+    if: github.ref_type == 'tag' && github.ref_protected
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [linux, windows]
+    runs-on: [self-hosted, "${{ matrix.os }}", patchplan-release]
+    environment: agent-release
+    timeout-minutes: 45
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+      RELEASE_PROFILE: ${{ vars.RELEASE_PROFILE }}
+      RELEASE_POLICY: ${{ vars[format('POLICY_{0}', matrix.os)] }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - if: matrix.os == 'linux'
+        env:
+          GPG_SIGNING_KEY: ${{ vars.GPG_SIGNING_KEY }}
+        run: bash deployment/native/build-linux.sh
+      - if: matrix.os == 'windows'
+        shell: pwsh
+        env:
+          RELEASE_CERT: ${{ vars.RELEASE_CERT }}
+          TIMESTAMP_URL: ${{ vars.TIMESTAMP_URL }}
+          WINGET_ID: ${{ vars.WINGET_ID }}
+          MSI_PUBLIC_BASE: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ github.ref_name }}
+        run: ./deployment/native/build-windows.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: native-${{ matrix.os }}
+          path: dist-native/
+          if-no-files-found: error
+      - if: inputs.publish
+        env:
+          IMPORT_GATEWAY: ${{ vars[format('IMPORT_{0}', matrix.os)] }}
+          IMPORT_TOKEN: ${{ secrets[format('IMPORT_TOKEN_{0}', matrix.os)] }}
+        run: python deployment/native/publish.py

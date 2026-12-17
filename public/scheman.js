@@ -1,7 +1,7 @@
-import {refreshed} from './workspace.js?v=2.0.158';
+import {refreshed} from './workspace.js?v=3.0.0';
 import { timeZone } from '/workspace-timezone.js';
 import { canRefreshInBackground, startAutoRefresh } from './auto-refresh.js';
-import { isDemoMode, jobStates as states } from './model.js?v=2.0.158';
+import { isDemoMode, jobStates as states } from './model.js?v=3.0.0';
 const demo = isDemoMode();
 const $ = q => document.querySelector(q);
 const e = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -185,7 +185,7 @@ async function results(run, requestedPage, background = false) {
       r.verification==='incomplete'?'The latest status scan is incomplete. Do not release or retry from partial evidence.':
       r.verification==='requested'?'Inventory scan queued · waiting for the agent to report inventory.':
       'No fresh status scan is available after this interruption.')+'</p>' : '';
-    const detail = (r.report ? '<details><summary>View job result</summary><pre>'+e(r.report.message)+
+    const detail = (r.report ? '<details><summary>View job result</summary><pre>'+e((r.report.code?r.report.code+'\n':'')+r.report.message)+
       (r.report.operatorNote?' '+e(r.report.operatorNote):'')+'</pre>'+
       (r.report.installed?'<b>Package changes</b><pre>'+e(r.report.installed)+'</pre>':'')+
       (['linux','windows-update','winget'].includes(r.channel) && r.action!=='reboot' && r.action!=='trivy'?

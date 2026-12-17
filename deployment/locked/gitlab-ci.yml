@@ -1,0 +1,20 @@
+# Include from a protected project. No signing credentials on this runner.
+stages: [verify, build]
+default:
+  tags: [patchplan-isolated]
+verify-agent:
+  stage: verify
+  script:
+    - npm ci --ignore-scripts
+    - node scripts/patchplan-release.mjs test
+build-agent:
+  stage: build
+  rules:
+    - if: '$CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_TAG'
+  script:
+    - test "$CI_COMMIT_TAG" = "v$(node -p "require('./package.json').version")"
+    - node scripts/patchplan-release.mjs build candidates
+    - cd candidates && sha256sum * > SHA256SUMS
+  artifacts:
+    paths: [candidates/]
+    expire_in: 3 days

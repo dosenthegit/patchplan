@@ -1,0 +1,19 @@
+request-agent-signing:
+  stage: deploy
+  image: node:24
+  environment: signing-requests
+  rules:
+    - if: '$CI_COMMIT_REF_PROTECTED == "true"'
+  id_tokens:
+    RELEASE_JWT:
+      aud: patchplan-release
+  variables:
+    SIGNING_PROFILE: prod
+  script:
+    - |
+      set -eu
+      umask 077
+      export GATEWAY_JWT_FILE=$(mktemp)
+      trap 'rm -f "$GATEWAY_JWT_FILE"' EXIT
+      printf '%s' "$RELEASE_JWT" > "$GATEWAY_JWT_FILE"
+      sh deployment/signing/request.sh linux-amd64 linux-arm64 windows-amd64

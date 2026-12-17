@@ -17,6 +17,8 @@
 !drizzle/*.sql
 !scripts/
 !scripts/build.mjs
+!scripts/export-server-policy.mjs
+!scripts/official-release.mjs
 !agents/
 !agents/go/
 !agents/go/go.mod
@@ -33,6 +35,7 @@
 !agents/linux/
 !agents/linux/Get-PatchplanAgent.sh
 !agents/linux/install.sh
+!agents/linux/enroll.py
 !agents/linux/patchplan-agent.service
 !agents/linux/patchplan-agent.timer
 !agents/linux/patchplan-runner.py

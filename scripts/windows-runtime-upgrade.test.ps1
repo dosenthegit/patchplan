@@ -14,6 +14,7 @@ $agentVersion = '2.0.101'
 $script:runtimeHealthy = $false
 function Write-RunnerLog($Event,$Details) {}
 function Get-ReleasePolicy { return @{Mode='disabled'} }
+function Get-TufPaths { return @{Policy=(Join-Path $directory "tuf.json")} }
 function Test-GoRuntime {
     if (-not $script:runtimeHealthy) { throw 'Simulated launch failure' }
     return $true
@@ -26,14 +27,9 @@ try {
     $backup = $runner + '.rollback'
     [IO.File]::WriteAllText($runner,'candidate')
     [IO.File]::WriteAllText($backup,'previous')
-    if ((Initialize-GoRuntime $runner) -or [IO.File]::ReadAllText($runner) -ne 'previous') {
-        throw 'A broken candidate must restore the previous runner.'
+    if ((Initialize-GoRuntime $runner) -or $script:goReady -or [IO.File]::ReadAllText($runner) -ne 'candidate' -or [IO.File]::ReadAllText($backup) -ne 'previous') {
+        throw 'Failed runtime must stop without replacing local code.'
     }
-    [IO.File]::WriteAllText($runner,'candidate')
-    if (-not (Initialize-GoRuntime $runner) -or $script:goReady) {
-        throw 'A legacy migration without a backup must use the PowerShell job path.'
-    }
-    [IO.File]::WriteAllText($backup,'previous')
     $script:runtimeHealthy = $true
     if (-not (Initialize-GoRuntime $runner) -or -not $script:goReady -or
         -not [IO.File]::Exists($backup) -or [IO.File]::ReadAllText($runner) -ne 'candidate') {

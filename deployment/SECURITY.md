@@ -1,6 +1,8 @@
+> **2.2.0 pilot** — [Current deployment rules](../docs/LOCKED.md) supersede earlier installation instructions below. Runtime downloads, server-triggered upgrades, rollback and remote uninstall are retired. Strict TUF and independent approval are required by the external updater.
+
 # Enterprise deployment
 
-Patchplan defaults to Enterprise mode. Run NGINX with the included site template, OAuth2 Proxy backed by your organization’s identity provider, and a private device PKI. Apply MFA and user lifecycle policies at the identity provider. The reverse proxy is the trust boundary for user identities and client certificate validation.
+Patchplan requires Enterprise authentication. Run NGINX with the included site template, OAuth2 Proxy backed by your organization’s identity provider, and a private device PKI. Apply MFA and user lifecycle policies at the identity provider. The reverse proxy is the trust boundary for user identities and client certificate validation.
 
 ## Configure the gateway
 
@@ -33,8 +35,8 @@ The console authorizes each API request. **History → Security audit (JSON)** r
 
 1. Issue a certificate with client-auth usage for the device through your device PKI. Keep the private key local; grant access only to the OS account running the agent channel.
 2. Get the SHA-256 fingerprint from the issued public certificate. For PEM use `openssl x509 -in device.pem -noout -fingerprint -sha256`. For Windows, export **only** the public certificate and use `certutil -hashfile device.cer SHA256` for a DER-encoded certificate. The Windows installer's `CertificateThumbprint` parameter instead uses the store's native 40-character lookup thumbprint.
-3. In **Agent status → Manage token**, select the host and channel, enter the device's SHA-256 fingerprint and create the code. Install with that single-use code within 15 minutes. Creating another code replaces the pending code. Credentials switch only after successful enrollment. Revoke a host/channel from the same dialog to invalidate its token and pending enrollment.
-4. For a server-hosted install, use the bootstrap from the credential dialog. Allow `/api/runner/download` on the device gateway, with the same client certificate and gateway header checks as enrollment. See [Download and install an agent](../README.md#download-and-install-an-agent-over-https).
+3. In **Agent status → Manage token**, select the host and channel, enter the device's SHA-256 fingerprint and create the code. Install with that single-use code within five minutes. Creating another code replaces the pending code. Credentials switch only after successful enrollment. Revoke a host/channel from the same dialog to invalidate its token and pending enrollment.
+4. Deploy an independently verified local agent package and the trust root before enrollment. Allow only the required authenticated runner API endpoints. Server-downloaded executable bootstrap is disabled. See [Official Trust](../docs/OFFICIAL-TRUST.md).
 5. Investigate interrupted jobs before re-enrolling. A newly enrolled channel starts with fresh inventory. Test one Linux host and each Windows channel before rollout.
 
 Linux, with the certificate and key in a root-owned directory and private key permissions set to `0600`:
@@ -53,7 +55,3 @@ Windows Update, using an elevated Windows PowerShell session, with the client ce
 ```
 
 For WinGet in the user session, use `-Channel winget` and install the certificate in `CurrentUser\My` for that account. The agent runs with the user's limited task token. Windows Update and restarts use the existing SYSTEM task, including its Windows Update inventory. The optional WinGet SYSTEM mode is reserved for explicitly managed machine-scope installs.
-
-## Home mode
-
-Use [Home mode](../README.md#home-mode) for a trusted private home lab. Select it explicitly with `PATCHPLAN_SECURITY_MODE=home`. Home uses per-agent bearer tokens and a separate local administrator account for the console. Enterprise credentials bound to a device certificate cannot authenticate in Home mode. Published demo APIs are protected by the same console identity and role checks in Enterprise mode.

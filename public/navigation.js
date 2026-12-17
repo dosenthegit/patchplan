@@ -1,4 +1,4 @@
-import {isDemoMode} from './model.js?v=2.0.158';
+import {isDemoMode} from './model.js?v=3.0.0';
 
 const paths = {
   grid:'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
@@ -33,7 +33,7 @@ const sections=[
   ['Monitoring',[
     ['Operations','operations','activity','/operations'],['Reports','reports','clipboard','/reports'],
     ['Change history','history','history']]],
-  ['Administration',[['Agent signing','signing','shield','/signing'],['Settings','settings','filter','/settings']]]
+  ['Administration',[['Agent trust','signing','shield','/signing'],['Settings','settings','filter','/settings']]]
 ];
 const items=sections.flatMap(([,links])=>links);
 export const views=new Set(['guide',...items.filter(item=>!item[3]).map(item=>item[1])]);
@@ -44,7 +44,7 @@ export function renderNavigation(view,demo,securityInfo,liveReady=true) {
     icon(glyph,19)+label+'</a>';
   $('#sidebar').innerHTML = '<a class="brand" href="/#overview" data-nav="overview"><span class="brand-icon">'+icon('layers',24)+'</span><span><b>Patchplan</b><small>Patch management</small></span></a>'+
     '<nav>'+sections.map(([title,entries],i)=>'<div class="nav-caption'+(i?' lower':'')+'">'+title.toUpperCase()+'</div>'+entries.map(links).join('')).join('')+'</nav>'+
-    '<div class="sidebar-foot"><div class="side-mode"><span class="side-mode-icon">'+icon(demo?'flask':'shield',17)+'</span><div><strong>'+ (demo?'Demo mode':securityInfo?.mode==='home'?'Home mode':'Live inventory')+'</strong><small>'+(demo?'Sample hosts':securityInfo?.version?esc('v'+securityInfo.version+' · '+securityInfo.role):'Saved workspace')+'</small></div></div>'+
+    '<div class="sidebar-foot"><div class="side-mode"><span class="side-mode-icon">'+icon(demo?'flask':'shield',17)+'</span><div><strong>'+ (demo?'Demo mode':'Enterprise')+'</strong><small>'+(demo?'Sample hosts':securityInfo?.version?esc('v'+securityInfo.version+' · '+securityInfo.role):'Saved workspace')+'</small></div></div>'+
     '<button type="button" class="mode-btn" data-action="mode">'+(demo?'Open live workspace':'Show sample data')+'</button></div>';
   $('#topbar').innerHTML = '<div class="crumb"><button class="icon-btn menu-toggle" data-menu-toggle aria-controls="sidebar" aria-expanded="'+document.body.classList.contains('menu-open')+'" aria-label="Menu">'+icon('menu')+'</button><span>Patchplan</span>'+icon('chevron',14)+'<b>'+items.find(([,route])=>route===view)[0]+'</b></div><div class="top-options"><button type="button" class="button" aria-label="Search workspace" data-global-search>'+icon('search',16)+'<span>Search</span></button><span class="context"><i></i>'+ (demo?'Sample data':liveReady?'Live workspace':'Loading workspace')+'</span><button type="button" class="button theme-button" data-theme-toggle>Dark mode</button></div>';
   window.patchplanTheme?.sync();
@@ -62,9 +62,9 @@ if(page){
   if(!demo)fetch('/api/security').then(r=>r.ok?r.json():null).then(info=>{
     if(!info)return;
     const label=$('.side-mode strong');
-    label.textContent=demo?'Demo mode':info.mode==='home'?'Home mode':'Live inventory';
+    label.textContent=demo?'Demo mode':'Enterprise';
     $('.side-mode small').textContent='v'+info.version+' · '+info.role;
   }).catch(()=>{});
 }
 
-import './workspace.js?v=2.0.158';
+import './workspace.js?v=3.0.0';

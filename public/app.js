@@ -1,8 +1,8 @@
 import { timeZone } from '/workspace-timezone.js';
 import { canRefreshInBackground, startAutoRefresh } from './auto-refresh.js';
-import { jobStatus, oses, states, agents, errors, guide, empty, keyFor, id, agentStatus, nextStep, outcome, runnerContact, guideTaskKey, importCsv, csvCell, example, normalizeWorkspace, isDemoMode } from './model.js?v=2.0.158';
+import { jobStatus, oses, states, agents, errors, guide, empty, keyFor, id, agentStatus, nextStep, outcome, runnerContact, guideTaskKey, importCsv, csvCell, example, normalizeWorkspace, isDemoMode } from './model.js?v=3.0.0';
 
-import {icon,renderNavigation,views} from './navigation.js?v=2.0.158';
+import {icon,renderNavigation,views} from './navigation.js?v=3.0.0';
 const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 const $ = selector => document.querySelector(selector);
 const dateFormat = new Intl.DateTimeFormat('en-GB', { dateStyle:'short', timeStyle:'short', timeZone });
@@ -21,7 +21,7 @@ const tones = {
 };
 const tag = (label, tone = tones[label] ?? 'neutral') => '<span class="tag '+tone+'"><i></i>'+esc(label)+'</span>';
 const btn = (label, action, glyph, kind = '') => '<button type="button" class="button '+kind+'" data-action="'+action+'">'+(glyph ? icon(glyph,17) : '')+esc(label)+'</button>';
-import {operationsTabs,refreshed} from './workspace.js?v=2.0.158';
+import {operationsTabs,refreshed} from './workspace.js?v=3.0.0';
 const currentRoute = () => {
   const route = location.hash.slice(1);
   return route === 'issues' ? 'agents' : views.has(route) ? route : 'overview';
@@ -127,7 +127,7 @@ async function load() {
     if (!response.ok) throw new Error(payload.message);
     revision = payload.revision;
     lastWorkspaceRead=Date.now();
-    liveData = normalizeWorkspace(payload.data ?? empty());
+    liveData = normalizeWorkspace(payload.data ?? {...empty(),threshold:payload.contactThreshold??48});
     liveReady = true;
     loadError = '';
   } catch (error) {
@@ -309,7 +309,7 @@ function filterBar(items) {
 function removalStatus(host) {
   const work = demo ? [] : hostRemovals.filter(row=>row.host===host.id);
   if (!work.length) return '';
-  const labels={waiting:'Waiting for agent',upgrade:'Agent upgrade required',sent:'Awaiting confirmation',done:'Agent removed',failed:'Cleanup failed'};
+  const labels={waiting:'Local cleanup required',upgrade:'Local cleanup required',sent:'Awaiting confirmation',done:'Agent removed',failed:'Cleanup failed'};
   return tag('Removal pending','amber')+work.map(row=>'<small>'+esc(channelName[row.channel] || row.channel)+
     ' · '+esc(labels[row.state] || row.state)+(row.detail?' · '+esc(row.detail):'')+'</small>').join('');
 }
@@ -395,13 +395,50 @@ function inventory() {
 }
 function agentView() {
   const d = data(), agentCounts = agentViewStates.map(a => d.hosts.filter(h=>contact(h).status===a).length);
-  return header('Agent status','Identify hosts with missing agents, stale contact or unknown status.',btn('Install agent','agent-install','download')+(!demo&&securityInfo?.role==='admin'?btn('Update all agents','agent-update-all','download'):'')+btn('Refresh','refresh-contacts','history')+(securityInfo?.role==='admin'?'<a class="button" href="/settings?tab=agents">Agent settings</a>':''))+
+  return header('Agent status','Identify hosts with missing agents, stale contact or unknown status.',btn('Install agent','agent-install','download')+btn('Refresh','refresh-contacts','history')+(securityInfo?.role==='admin'?'<a class="button" href="/settings?tab=agents">Agent settings</a>':''))+
     (!demo && contactError ? '<p class="scheduler-message" role="status">'+esc(contactError)+'</p>' : '')+
     metrics(agentViewStates.map((a,i)=>[a,agentCounts[i],
       ['All expected channels contacted recently','No registered agent','Last contact exceeds the threshold','Registered agent has yet to connect','Expected channels have different contact states','Contact status unavailable'][i],
       ['activity','server','alert','clock','alert','info'][i],['green','amber','red','blue','amber','blue'][i],'agent-filter:'+i]))+
     '<section class="panel inventory">'+panelTitle('Agent inventory',demo?'Demo mode displays sample agent reports.':'Versions are reported per agent channel. Automatic updates are '+(agentAutoUpdate?'enabled.':'disabled.')+(agentTargetRelease?' Server release '+agentTargetRelease+'.':''))+filterBar(d.hosts)+hostTable(getHosts())+'</section>';
 }
+function permissionBadge(p){
+  if(!p||contactError||p.state==='unknown')return tag('Awaiting report','neutral');
+  if(p.state==='stale'||Date.now()-contactCheckedAt>300000)return tag('Stale report','amber');
+  if(p.state==='review')return tag('Review permissions','amber');
+  return p.state==='match'?tag('Reported match','blue'):tag('No baseline','neutral');
+}
+async function agentPermissions(host){
+  if(!host||demo)return;
+  showDialog('Permissions · '+host.name,'Read-only snapshot. Local policy is managed on the host.','<div id="permission-detail">Refreshing…</div>','',null);
+  const el=$('#permission-detail');
+  dialog.querySelector('footer button').textContent='Close';
+  await refreshContacts();
+  if(!el.isConnected)return;
+  if(contactError){el.textContent='Unable to refresh permissions. No cached permissions displayed.';return}
+  const runners=agentContacts?.get(host.id)||[];
+  const state=v=>v===true?tag('Allowed','blue'):v===false?tag('Blocked','neutral'):'—';
+  const lines=[['patch','Targeted patch'],['bulk','Update all'],['reboot','Restart'],['remove','Remove agent'],['update','Agent update']];
+  el.innerHTML='<p>Patchplan role · <b>'+esc(securityInfo?.role||'Unknown')+'</b> · '+esc(securityInfo?.mode)+' · '+fmt(contactCheckedAt)+'</p>'+
+    (runners.length?runners.map(r=>{
+      const p=r.permissions||{},v=p.values;
+      const integrity=['restricted','managed'].includes(p.profile)?'Local file check reported · verify independently':'Unknown or inactive';
+      const title='<h3>'+esc(channelName[r.channel])+' '+permissionBadge(p)+'</h3><p>Deployment · '+esc(r.deployment||'unknown')+' · Agent profile · '+esc(p.agentProfile||'unknown')+' · Guard profile · '+esc(p.profile||'unknown')+' · '+integrity+'</p>'+(p.guardStatus?'<p class="muted">Guard: '+esc(p.guardStatus)+'</p>':'');
+      const detail='<p>'+esc(r.agent_version||'Version unknown')+' · '+(p.at?'Report '+fmt(p.at):'No current HTTPS report')+'</p>';
+      if(!v)return title+detail+'<p>Local permissions unknown. Wait for a new report from a compatible agent.</p>';
+      const row=(k,label)=>{
+        const na=r.channel==='winget'&&k==='reboot';
+        const access=k==='remove'||k==='update'?false:p.canSchedule;
+        const changed=p.differences.includes(k);
+        return '<tr><td>'+label+(changed?' '+tag('Differs','amber'):'')+'</td><td>'+(na?'—':state(access))+'</td><td>'+(na?'—':state(v[k]))+'</td><td>'+(na?'—':state(p.expected?.[k]))+'</td></tr>';
+      };
+      return title+detail+'<p>Reported account · <b>'+esc(v.account)+'</b>'+(p.differences.includes('account')?' · Expected '+esc(p.expected.account):'')+
+        ' · TUF '+(v.tuf?'reported ready':'not ready')+(p.tufRequired?' (required)':'')+(p.differences.includes('tuf')?' · Expected '+(p.expected.tuf?'ready':'off'):'')+'</p>'+
+        '<div class="table-wrap"><table class="permissions-table"><thead><tr><th>Action</th><th>Your role</th><th>Agent policy</th><th>Expected</th></tr></thead><tbody>'+lines.map(x=>row(...x)).join('')+'</tbody></table></div>';
+    }).join(''):'<p>No agent registered.</p>')+
+    '<p>Your role shows request access for this host. Agent policy shows local switches. Release trust, maintenance windows and OS permissions can still prevent execution.</p><p>Fresh reported denials block scheduling, but positive reports never authorize jobs. Self-reported over HTTPS; not attestation of code or OS rights. Reopen to refresh.</p>';
+}
+
 function agentRow(host) {
   const summary = contact(host);
   const runners = agentContacts?.get(host.id) ?? [];
@@ -410,14 +447,14 @@ function agentRow(host) {
   const [primaryChannel, secondaryChannel] = channelIds.map(channel=>{
     const runner = runners.find(entry=>entry.channel===channel);
     const status = channelContact(runner);
-    const updateStatus = runner && (runner.update_requested!=null ? 'Update queued · waiting for an idle HTTPS poll' : runner.update_available ? 'Update available' : runner.migration_available ? 'Go migration available' : '');
+    const updateStatus = runner?.local_controller?'Local update route':({external:'External deployment',migration:'Inventory only · upgrade locally',blocked:'Unsupported · local replacement required'})[runner?.deployment];
     return '<div class="agent-channel"><b>'+esc(channelName[channel])+'</b>'+
       '<div class="agent-channel-status">'+tag(status.status)+'<div class="agent-channel-details">'+
       (runner ? '<small>'+esc(runner.agent_version || 'Version unreported')+
         (updateStatus?' · '+esc(updateStatus):'')+'</small>' : '')+
+      (admin&&runner?.deployment==='external'&&runner.local_controller&&channel!=='winget'?btn(runner.release_check?'Check requested':'Request local check','agent-check:'+host.id,'history'):'')+
       (status.lastSeen ? '<small>Last contact '+fmt(status.lastSeen)+'</small>' : '')+'</div></div>'+
-      (admin&&(runner?.update_available || runner?.migration_available)&&runner.update_requested==null?'<button type="button" class="button" data-action="agent-update:'+esc(host.id)+
-        '" data-channel="'+esc(channel)+'" aria-label="Update '+esc(channelName[channel])+' agent">'+(runner.update_available?'Update agent':'Migrate to Go')+'</button>':'')+'</div>';
+      '</div>';
   });
   const trivy = !demo && host.os==='Linux' ? runners.find(runner=>runner.channel==='linux') : null;
   const scanner = trivy ? '<div class="agent-channel"><b>Trivy</b><div class="agent-channel-status">'+
@@ -426,33 +463,8 @@ function agentRow(host) {
   return '<tr><td><button type="button" class="text-btn" data-action="agent-host:'+esc(host.id)+'"><b>'+
     esc(host.name)+'</b></button><small>'+esc(host.os+' · '+host.site)+'</small></td><td>'+
     tag(summary.status)+'</td><td>'+primaryChannel+'</td><td>'+(secondaryChannel || scanner || '—')+'</td><td>'+
+    (!demo?btn('Permissions','agent-permissions:'+esc(host.id),'shield')+(runners.some(r=>r.permissions?.state==='review')?tag('Review','amber'):''):'')+
     btn('Agent logs','agent-logs:'+host.id,'history')+(admin?'<button type="button" class="button" data-action="agent-token:'+esc(host.id)+'">Manage token</button>':'')+'</td></tr>';
-}
-
-function queueAllAgentUpdates() {
-  showDialog('Update all agents','Queue the latest runtime for eligible agent channels across the workspace.',
-    '<p>Agents download the update over HTTPS when idle. This applies to every eligible host, including hosts outside the current filter.</p>',
-    'Queue updates',async ()=>{
-      const response=await fetch('/api/schedule/agent-update',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({all:true})});
-      const result=await response.json();
-      if (!response.ok) throw new Error(result.message || 'Could not queue agent updates.');
-      await updateContacts();
-      return result.queued ? result.queued+' agent channel(s) queued.' : 'No additional agent channels need an update.';
-    });
-}
-
-async function queueAgentUpdate(host, channel, button) {
-  button.disabled=true;
-  try {
-    const response=await fetch('/api/schedule/agent-update',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({host,channel})});
-    if (!response.ok) throw new Error((await response.json()).message || 'Could not queue the agent update.');
-    await updateContacts();
-    notify('Agent update queued for the next idle HTTPS poll.');
-  } catch (error) {
-    notify(error.message);
-  } finally { button.disabled=false; }
 }
 
 const isAlpineHost = (os, version) => os==='Linux' && /\balpine\b/i.test(version || '');
@@ -468,27 +480,60 @@ function alpineHostSaved(hostId) {
     '',null,canEnroll?btn('Manage token','agent-token:'+hostId,'shield'):'');
 }
 
+function certificatePreparation(os) {
+  const windows = os !== 'Linux';
+  const command = windows ? `$store = 'LocalMachine' # Use CurrentUser for per-user WinGet
+$now = Get-Date
+$certs = @(Get-ChildItem "Cert:\\$store\\My" | Where-Object {
+  $_.HasPrivateKey -and $_.NotBefore -le $now -and $_.NotAfter -gt $now -and
+  ($_.EnhancedKeyUsageList.ObjectId -contains '1.3.6.1.5.5.7.3.2')
+})
+$certs | Format-Table Subject, Issuer, Thumbprint, NotAfter
+if ($certs.Count -eq 1) { $cert = $certs[0] }
+elseif ($certs.Count -gt 1) { $cert = $certs | Where-Object Thumbprint -eq (Read-Host 'Select approved certificate thumbprint') }
+else { throw 'No valid client authentication certificate. Contact your PKI administrator.' }
+if (@($cert).Count -ne 1) { throw 'Select exactly one certificate.' }
+$sha = [Security.Cryptography.SHA256]::Create()
+try { [BitConverter]::ToString($sha.ComputeHash($cert.RawData)).Replace('-','').ToLowerInvariant() } finally { $sha.Dispose() }` : `sudo openssl x509 -in /path/to/device.crt -noout -fingerprint -sha256`;
+  return '<section class="agent-install-section"><h3>1. Prepare device certificate</h3><p>Use a client authentication certificate issued by your trusted device CA. The gateway must trust that CA. Never upload or copy the private key.</p>'+
+    '<p>'+ (windows?'Run this in elevated Windows PowerShell for Windows Update or system WinGet. For per-user WinGet, run as that user and change the store to CurrentUser. Verify the certificate belongs to this host.':'Run on the registered Linux host using its existing device certificate.')+'</p><pre class="preline">'+esc(command)+'</pre><p>Copy the SHA-256 result below. Verify the fingerprint through your trusted host administration channel.</p><h3>2. Create enrollment code</h3></section>';
+}
+
 function agentTokenForm(host) {
   if (!host) return;
   const channels = (host.os==='Linux'?['linux']:['windows-update','winget']).map(c=>[channelName[c],c]);
-  const enterprise=securityInfo?.enterprise;
-  showDialog('Manage agent · '+host.name,enterprise?'Enrollment codes expire after 15 minutes and are tied to the device certificate.':'Each channel has its own token.',
+  const bound=(agentContacts?.get(host.id)||[]).some(c=>c.certificateBound);
+  const methods=[...(bound?[['Use registered certificate','registered']]:[]),
+    ...(securityInfo?.dnsEnrollment?[['Match verified certificate DNS name','dns']]:[]),
+    ['Enter verified fingerprint','fingerprint']];
+  showDialog('Register agent · '+host.name,'Use a five-minute, single-use enrollment code and a trusted device certificate.',
     field('Agent channel',select('channel',channels,channels[0][1]))+
-    field('Action',select('token-action',[[enterprise?'Create enrollment code':'Create new token','create'],['Revoke credentials','revoke']],'create'))+
-    (enterprise?field('Device certificate fingerprint (SHA-256)',input('fingerprint','','maxlength="100" placeholder="SHA-256 fingerprint"')):''),
+    field('Action',select('token-action',[['Create enrollment code','create'],['Revoke credentials','revoke']],'create'))+
+    ('<div id="enroll-identity">'+field('Device identity',select('identity',methods,methods[0][1]))+
+      '<p id="enroll-identity-help" class="muted"></p><div id="enroll-fingerprint">'+field('Verified certificate SHA-256',input('fingerprint','','maxlength="160" placeholder="Paste SHA-256 result"'))+
+      '<details><summary>How to obtain the fingerprint</summary>'+certificatePreparation(host.os)+'</details></div></div>')+
+    '<p class="muted">Create the code, then run the installation command from your independently verified agent package.</p>',
     'Apply',async form=>{
-      const revoke = get(form,'token-action') === 'revoke', channel = get(form,'channel');
+      const revoke = get(form,'token-action') === 'revoke', channel = get(form,'channel'), identity=get(form,'identity');
       busy = true;
       try {
         const response = await fetch('/api/schedule/runner',{method:'POST',headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({host:host.id,channel,fingerprint:get(form,'fingerprint'),revoke})});
+          body:JSON.stringify({host:host.id,channel,identity,fingerprint:identity==='fingerprint'?get(form,'fingerprint').replace(/^sha256 fingerprint=/i,''):'',revoke})});
         const result = await response.json();
         if (!response.ok) throw new Error(result.message || 'Could not manage the token.');
         await refreshContacts();
-        if (!revoke && securityInfo?.mode==='home') await refreshSecurity();
         return revoke?'Token revoked.':{token:result.token,expires:result.expires,channel,alpine:isAlpineHost(host.os,displayedOsVersion(host))};
       } finally { busy = false; }
     });
+  {
+    const action=dialog.querySelector('[name="token-action"]'),method=dialog.querySelector('[name="identity"]');
+    const sync=()=>{
+      dialog.querySelector('#enroll-identity').hidden=action.value==='revoke';
+      dialog.querySelector('#enroll-fingerprint').hidden=method.value!=='fingerprint';
+      dialog.querySelector('#enroll-identity-help').textContent=method.value==='dns'?'The gateway must validate a client certificate whose exact DNS SAN matches '+host.name+'. No fingerprint is required.':method.value==='registered'?'Reuse the certificate already bound to this host.':'Verify the fingerprint through your trusted host administration channel.';
+    };
+    action.addEventListener('change',sync);method.addEventListener('change',sync);sync();
+  }
 }
 
 async function refreshRolloutView(background = false) {
@@ -593,8 +638,8 @@ const validateTime = (time,label) => {
 };
 function removeHostForm(host) {
   if (!host || busy || demo || securityInfo?.role!=='admin' || removalStatus(host)) return;
-  showDialog('Delete host · '+host.name,'This cancels waiting maintenance jobs for the host and queues removal of its registered agents.',
-    '<p>The host remains in inventory until every registered channel confirms removal. Agents that are offline or need an upgrade remain pending.</p>'+
+  showDialog('Delete host · '+host.name,'This cancels waiting maintenance jobs for the host and requires local agent cleanup.',
+    '<p>The host remains in inventory until an administrator confirms local removal of every channel.</p>'+
     '<label class="check-inline"><input type="checkbox" name="confirmRemoval" required> I confirm removal of this host and its Patchplan agents</label>',
     'Delete host and uninstall agents',async form=>{
       busy = true;
@@ -610,7 +655,7 @@ function removeHostForm(host) {
 }
 
 function hostRemovalForm(host) {
-  const rows = hostRemovals.filter(row=>row.host===host.id && ['sent','failed'].includes(row.state));
+  const rows = hostRemovals.filter(row=>row.host===host.id && ['waiting','upgrade','sent','failed'].includes(row.state));
   const summary = '<div>'+removalStatus(host)+'</div>';
   const forceButton = securityInfo?.role==='admin'
     ? '<button type="button" class="button danger" data-action="force-removal:'+esc(host.id)+'">Force removal…</button>' : '';
@@ -690,7 +735,7 @@ async function agentLogs(host){
     const [label,tone]=jobStatus(job.state);
     return '<h3>'+esc(job.name)+'</h3><p>'+esc(channelName[job.channel] || job.channel)+' · '+tag(label,tone)+
       '</p><p class="muted">'+esc('Started '+fmt(job.started)+' · Result recorded '+fmt(job.finished))+
-      '</p><pre class="host-activity-output">'+esc(report.message || 'No result details reported.')+'</pre>'+
+      '</p><pre class="host-activity-output">'+esc((report.code?report.code+'\n':'')+(report.message || 'No result details reported.'))+'</pre>'+
       (report.installed ? '<h4>Reported package changes</h4><pre class="host-activity-output">'+esc(report.installed)+'</pre>' : '')+
       (key==='installation' ? '<h4>Package manager output</h4>'+
         (report.packageOutput ? '<pre class="host-activity-output" tabindex="0">'+esc(report.packageOutput)+'</pre>' :
@@ -848,7 +893,7 @@ function hostForm(h) {
         if (h) d.hosts[d.hosts.findIndex(row=>row.id===h.id)] = record;
         else d.hosts.push(record);
       },{title:h?'Host updated':'Host added',detail:(h&&h.name!==record.name?h.name+' → ':'')+record.name+' · '+record.state+(record.errorType?' · '+record.errorType:'')});
-      return !h && !demo && isAlpineHost(record.os,record.osVersion) ? {alpineHost:record.id} : 'Host saved.';
+      return !h && !demo && securityInfo?.role==='admin' ? {registerHost:record.id} : 'Host saved.';
     }, h?'<div class="host-footer-actions">'+hostDeleteControl(h)+'</div>':'');
   const form = $('#edit-form');
   if (h) mountHostActivityTabs(form,h);
@@ -925,6 +970,7 @@ function countPicked() {
   if (count) count.textContent = dialog.querySelectorAll('.picker-row input:checked').length+' selected';
 }
 function thresholdForm() {
+  if(!demo&&securityInfo?.serverPolicyLocked){showDialog('Agent contact threshold','Deployment-managed setting.', '<p>'+esc(data().threshold)+' hours. Change contactThreshold in the server policy and recreate Patchplan.</p>','',null);return;}
   showDialog('Agent contact threshold','An agent is marked as not reporting when its last contact exceeds this threshold.',
     field('Hours',input('hours',data().threshold,'type="number" min="1" max="8760" step="1" required')),
     'Save threshold',async form=>{
@@ -991,6 +1037,13 @@ document.addEventListener('click', event => {
     'host-page':()=>{hostPage=Number(a);updateHostResults();},
     'history-page':()=>{historyPage=Number(a);render();},
     'manual-record':()=>{const h=d.hosts.find(x=>x.id===$('#manual-host').value);if(h)manualRecord(h);else notify('Select a host.');},
+    'agent-permissions':()=>agentPermissions(d.hosts.find(x=>x.id===a)),
+    'agent-check':async()=>{
+      const h=d.hosts.find(x=>x.id===a);
+      const response=await fetch('/api/schedule/agent-check',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({host:a,channel:h.os==='Windows'?'windows-update':'linux'})});
+      if(!response.ok)return notify('Could not request an update check.');
+      await load();notify('Requested for the next eligible poll. Requires a local updater and independent approval.');
+    },
     'agent-logs':()=>agentLogs(d.hosts.find(x=>x.id===a)),
     'agent-host':()=>{
       const host=d.hosts.find(item=>item.id===a);
@@ -1008,9 +1061,6 @@ document.addEventListener('click', event => {
     'export':()=>downloadCsv(),
     'threshold':()=>thresholdForm(),
     'agent-install':()=>agentInstallationGuide(),
-    'refresh-linux-command':()=>refreshLinuxCommand(button),
-    'agent-update-all':()=>queueAllAgentUpdates(),
-    'agent-update':()=>queueAgentUpdate(a,button.dataset.channel,button),
     'agent-token':()=>agentTokenForm(d.hosts.find(h=>h.id===a)),
     'guide-note':()=>guideForm(Number(a)),
     'close':()=>{if(!busy)dialog.close();},
@@ -1057,85 +1107,36 @@ document.addEventListener('change',async event=>{
   }
 });
 async function agentInstallationGuide() {
-  if (!demo && securityInfo?.mode==='home') await refreshSecurity();
-  const enterprise = securityInfo?.enterprise !== false;
-  const intro = enterprise
-    ? 'For an initial installation, an administrator creates a certificate-bound enrollment code in Manage token.'
-    : 'For an initial installation, an administrator creates a token for the selected channel in Manage token.';
+  const intro = 'For an initial installation, an administrator creates a certificate-bound enrollment code in Manage token.';
   const channels = ['linux','windows-update','winget'];
   if (!dialog.open) returnFocus = document.activeElement;
   onSubmit = null;
   dialog.innerHTML = '<header class="dialog-head"><div><h2 id="dialog-title" tabindex="-1">Install agent</h2><p>'+
     esc(intro)+'</p></div><button type="button" class="icon-btn" data-action="close" aria-label="Close">'+icon('close')+
     '</button></header><div class="dialog-body">'+
-    '<p class="muted">For HTTPS installations, download the bootstrap script and run it on the registered host. It retrieves the agent from Patchplan.</p>'+
-    channels.map(channel=>'<section class="agent-install-section"><h3>'+esc(channelName[channel])+'</h3>'+
-      enrollmentInstructions(channel,enterprise)+'</section>').join('')+
-    '<p class="muted">To update an existing Windows agent without changing its registration, download a fresh channel-specific Get-PatchplanAgent.ps1 from this page and run it with the same channel and -Update. The script retrieves the authenticated runtime bundle from this Patchplan server. For WinGet system mode, add -WinGetSystem. Run Windows Update and WinGet system updates in an elevated PowerShell; run per-user WinGet as the installed Windows user. Afterward, check Last contact on this page.</p></div>'+
+    ('<p class="muted">1. Stage the signed release with the independent TUF verifier. 2. Create a five-minute code in Manage token. 3. Run the command locally. 4. Check Agent status → Permissions. Confirm the release independently on the host.</p>')+
+    ('<p>Use a trusted client certificate. Automatic DNS matching is '+(securityInfo?.dnsEnrollment?'enabled.':'disabled. Enable dnsEnrollment only when your device CA enforces DNS SAN ownership.')+'</p>')+channels.map(channel=>'<section class="agent-install-section"><h3>'+esc(channelName[channel])+'</h3>'+
+      enrollmentInstructions(channel)+'</section>').join('')+
+    ('<p class="muted">To update manually without changing registration, run Install-Runner.ps1 -Update from the independently verified Windows package with the same channel. For WinGet system mode, add -WinGetSystem. Run Windows Update and WinGet system updates in an elevated PowerShell; run per-user WinGet as the installed Windows user. Afterward, check Last contact on this page.</p></div>')+
     '<footer><button type="button" class="button" data-action="close">Close</button></footer>';
   if (!dialog.open) dialog.showModal();
   else $('#dialog-title').focus();
 }
 
-function linuxDownloadCommand(ticket, command) {
-  const url = new URL('/api/schedule/agent-bootstrap/Get-PatchplanAgent.sh',window.location.origin);
-  url.searchParams.set('ticket',ticket);
-  return "wget -O Get-PatchplanAgent.sh '"+url.href+"' &&\n"+command;
-}
-
-async function refreshLinuxCommand(button) {
-  const panel = button.closest('[data-linux-install]');
-  const command = panel.querySelector('pre');
-  const status = panel.querySelector('[role="status"]');
-  button.disabled = true;
-  try {
-    const response = await fetch('/api/schedule/linux-bootstrap-ticket',{method:'POST'});
-    const {ticket,message} = await response.json();
-    if (!response.ok || !ticket) throw new Error(message || 'Could not refresh the download link.');
-    command.textContent = linuxDownloadCommand(ticket,command.dataset.runCommand);
-    status.textContent = 'New link ready. Copy the full command and run it within 15 minutes while signed in.';
-  } catch (error) {
-    status.textContent = error.message || 'Could not refresh the download link.';
-  } finally { button.disabled = false; }
-}
-
-function enrollmentInstructions(channel, enterprise, alpine = false) {
+function enrollmentInstructions(channel, alpine = false) {
   const agentOrigin = securityInfo?.agentOrigin || 'https://YOUR-AGENT-ORIGIN';
   const linux = channel==='linux';
-  const http = agentOrigin.startsWith('http://');
-  const program = linux ? 'Get-PatchplanAgent.sh' : 'Get-PatchplanAgent.ps1';
-  const serverArgument = securityInfo?.agentOrigin && !http ? '' : " '"+agentOrigin+"'";
+  if (!agentOrigin.startsWith('https://')) return '<p>Configure a trusted HTTPS origin before enrolling agents.</p>';
+  const account = linux?'Run on the registered Linux host.':channel==='winget'?'Run as the intended WinGet user (or use the system installation).':'Run in elevated Windows PowerShell.';
+  const serverArg="'"+agentOrigin.replaceAll("'",linux?"'\"'\"'":"''")+"'";
   const command = linux
-    ? (alpine?'bash ':'sudo bash ')+(http?'install.sh --allow-http':program)+
-      (enterprise?" --cert '<device certificate PEM>' --key '<private key PEM>'":'')+serverArgument
-    : http ? ".\\Install-Runner.ps1 -Channel "+channel+" -Server '"+agentOrigin+"' -AllowHttp"
-      : '.\\'+program+(serverArgument?' -Server'+serverArgument:'');
-  const account = linux?'Run on the registered Linux host.':channel==='winget'?
-    'Run as the Windows user who will use WinGet.':'Run in an elevated Windows PowerShell on the registered host.';
-  const location = http ? ' Copy the complete '+(linux?'agents/linux':'agents/windows')+' directory from the release first.' : '';
-  const bootstrap = '/api/schedule/agent-bootstrap'+(linux?'/'+program:'?channel='+encodeURIComponent(channel));
-  const canDownload = !http && !demo && securityInfo?.role==='admin';
-  const download = canDownload
-    ? '<a class="button" href="'+esc(bootstrap)+'" download="'+esc(program)+'">Download '+esc(program)+'</a>' : '';
-  const refreshLinux = canDownload && linux && !enterprise && window.location.protocol==='https:';
-  const ticket = securityInfo?.linuxBootstrapTicket;
-  const commandPanel = refreshLinux
-    ? '<div data-linux-install><pre class="preline" data-run-command="'+esc(command)+'">'+
-      esc(ticket?linuxDownloadCommand(ticket,command):command)+'</pre>'+
-      btn('Refresh Linux command','refresh-linux-command','history')+
-      '<p class="muted" role="status">Copy the full command and run it within 15 minutes while signed in. If the link expires, refresh the command here.</p></div>'
-    : '<pre class="preline">'+esc(command)+'</pre>';
-  const hint = !securityInfo?.agentOrigin?' Replace YOUR-AGENT-ORIGIN with your device gateway hostname.':'';
-  const remoteSigned = !linux && !http
-    ? '<details><summary>Windows blocked the downloaded script</summary>'+
-      '<p class="muted">If RemoteSigned blocks this file, verify that it came from your Patchplan console and review it first. Then unblock this file from its download directory and retry. If your policy requires signed scripts, use a package signed by your organization.</p>'+
-      '<pre class="preline">'+esc('Unblock-File -LiteralPath .\\Get-PatchplanAgent.ps1')+'</pre></details>' : '';
-  const prerequisites = !linux ? '' : alpine ? alpinePrerequisites() :
-    '<details><summary>Installing on Alpine Linux?</summary>'+alpinePrerequisites()+
-    '<p>Run the installation command as root and omit <code>sudo</code>.</p></details>';
-  const trivy = linux ? '<p class="muted">The Linux agent collects OS package evidence for central Trivy scans.</p>' : '';
-  return prerequisites+'<p class="muted">'+esc(account+location+hint)+' Paste the credential only when prompted.</p>'+
-    download+commandPanel+trivy+remoteSigned;
+    ? (alpine?'bash ':'sudo bash ')+'install.sh --profile inventory'+(" --cert '<device certificate PEM>' --key '<private key PEM>'")+' '+serverArg
+    : '.\\Install-Runner.ps1 -Channel '+channel+' -Profile Inventory -Server '+serverArg+'';
+  return (linux?(alpine?alpinePrerequisites():'<details><summary>Installing on Alpine Linux?</summary>'+alpinePrerequisites()+'</details>'):'')+
+    '<p class="muted">'+esc(account)+' Install the independently verified local release first. Inventory is the default. Maintenance requires a separately provisioned Guard and explicit local permissions. Paste the credential only when prompted.</p>'+
+    '<pre class="preline">'+esc(command)+'</pre>'+
+    (linux?'<p>For maintenance (local authorization only): stage verified release, then configure the independently verified Guard with the approved manifest. Install with the following options only if you intend to allow all updates. Add --allow-reboot separately if required.</p><pre class="preline">'+esc(command.replace('--profile inventory','--profile managed --allow-patch-all'))+'</pre>':'<p>For maintenance use the machine channel with an independently configured Guard. Add -AllowReboot only for Windows Update and only when intended.</p><pre class="preline">'+esc(command.replace('-Profile Inventory','-Profile Managed -AllowPatchAll')+(channel==='winget'?' -WinGetSystem -AcceptWinGetAgreements':''))+'</pre>')+
+    (linux?'<p>Native deployment with local trust configured. Choose one route at registration. Auto uses registered packages first.</p><pre class="preline">'+esc(['--auto','--github-release','--package-repository https://pkg.example.org'].map(route=>'sudo patchplan-agent register '+route+' --server '+serverArg+(' --cert /etc/device.pem --key /etc/device.key')).join('\n'))+'</pre>':'<p>For machine deployment use the trusted WinGet manifest or a verified manual MSI. Register locally using Native.ps1 -Action Register -Server '+esc(serverArg)+' -Channel '+channel+(channel==='winget'?' -AcceptWinGetAgreements':'')+'. The local installer retains the route.</p>')+ (!linux?'<p>The installer selects a unique valid client certificate automatically. If several exist, use -CertificateThumbprint with the approved certificate. For system WinGet add -WinGetSystem -AcceptWinGetAgreements.</p>':'');
 }
 
 dialog.addEventListener('submit',async event=>{
@@ -1150,14 +1151,14 @@ dialog.addEventListener('submit',async event=>{
       onSubmit = null;
       dialog.innerHTML = '<header class="dialog-head"><div><h2 id="dialog-title">'+(message.expires?'One-time enrollment code':'Agent token')+'</h2><p>'+
         (message.expires?'Enter this code on the matching device before '+esc(fmt(message.expires))+'.':'Save this token in the agent configuration. It is shown only once.')+'</p></div></header>'+
-        '<div class="dialog-body">'+enrollmentInstructions(message.channel,Boolean(message.expires),message.alpine)+
+        '<div class="dialog-body">'+enrollmentInstructions(message.channel,message.alpine)+
         field(message.expires?'Enrollment code':'Token',input('token',message.token,'class="runner-token" readonly'))+'</div>'+
         '<footer><button type="button" class="button" data-action="close">Close</button></footer>';
       dialog.querySelector('[name="token"]').select();
       render();
-    } else if (message?.alpineHost) {
+    } else if (message?.registerHost) {
       render();
-      alpineHostSaved(message.alpineHost);
+      agentTokenForm(data().hosts.find(h=>h.id===message.registerHost));
     } else {
       dialog.close();
       render();

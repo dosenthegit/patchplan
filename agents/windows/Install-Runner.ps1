@@ -6,15 +6,24 @@ param(
     [Parameter(ParameterSetName='Install')][switch]$AcceptWindowsUpdateEulas,
     [switch]$WinGetSystem,
     [switch]$UseSystemExecutionPolicy,
+    [switch]$DeferStart,
     [Parameter(ParameterSetName='Install')][switch]$AcceptWinGetAgreements,
     [Parameter(ParameterSetName='Install')][string]$CertificateThumbprint,
     [Parameter(ParameterSetName='Install')][SecureString]$EnrollmentSecret,
     [ValidateSet('Tls12','Tls13','SystemDefault')][string]$TlsPolicy = 'SystemDefault',
-    [Parameter(ParameterSetName='Install')][switch]$AllowHttp
+    [Parameter(ParameterSetName='Install')][Alias('Profile')][ValidateSet('Inventory','Managed','Restricted')][string]$AgentProfile='Inventory',
+    [Parameter(ParameterSetName='Install')][switch]$AllowPatchAll,
+    [Parameter(ParameterSetName='Install')][switch]$AllowReboot
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
 . (Join-Path $PSScriptRoot 'Transport.ps1')
+
+$helper = Join-Path $PSScriptRoot 'patchplan-windows-inventory.exe'
+if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) { throw 'Verified local helper missing.' }
+$runnerText = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Runner.ps1') -Raw
+$expected = [regex]::Match($runnerText,'(?m)^\$script:inventoryHash = ''([a-f0-9]{64})''')
+if (-not $expected.Success -or (Get-FileHash -LiteralPath $helper -Algorithm SHA256).Hash -ne $expected.Groups[1].Value) { throw 'Local Windows helper is not bound to the verified runner.' }
 
 function Get-AgentExecutionPolicyArgument([string]$AgentChannel, [bool]$UseExistingPolicy) {
     if ($AgentChannel -eq 'windows-update' -and -not $UseExistingPolicy -and
@@ -27,9 +36,9 @@ function Get-AgentExecutionPolicyArgument([string]$AgentChannel, [bool]$UseExist
     return ''
 }
 
-if (-not $Update -and (($Server.Scheme -ne 'https' -and -not ($Server.Scheme -eq 'http' -and ($Server.IsLoopback -or $AllowHttp))) -or
+if (-not $Update -and ($Server.Scheme -ne 'https' -or
     $Server.AbsolutePath -ne '/' -or $Server.Query -or $Server.Fragment -or $Server.UserInfo)) {
-    throw 'Enter an HTTPS origin without a path. LAN HTTP requires -AllowHttp.'
+    throw 'Enter an HTTPS origin without a path.'
 }
 
 if ($WinGetSystem -and ($Channel -ne 'winget' -or (-not $Update -and -not $AcceptWinGetAgreements))) {
@@ -39,6 +48,11 @@ $current = [Security.Principal.WindowsIdentity]::GetCurrent()
 $settingsName = 'Windows Update'
 $powerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $systemRunner = $Channel -eq 'windows-update' -or $WinGetSystem
+if (-not $Update) {
+    if ($AgentProfile -ne 'Inventory' -and -not $systemRunner) { throw 'Per-user WinGet is inventory-only. Use -WinGetSystem for maintenance.' }
+    if (($AllowPatchAll -or $AllowReboot) -and $AgentProfile -eq 'Inventory') { throw 'Select Managed or Restricted before granting maintenance.' }
+    if ($AllowReboot -and $Channel -ne 'windows-update') { throw 'Only the Windows Update channel can restart the machine.' }
+}
 if ($systemRunner) {
     $principal = [Security.Principal.WindowsPrincipal]::new($current)
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -75,6 +89,7 @@ if ($legacyTask -and $legacyTask.State -ne 'Disabled') {
 $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
 if ($existing -and $existing.State -eq 'Running') { throw 'Wait for the current agent run to finish before upgrading.' }
 if ($Update -and -not $existing) { throw 'Existing agent task not found. Run a fresh installation first.' }
+if (-not $Update -and ($existing -or (Test-Path -LiteralPath (Join-Path $directory 'runner.json')))) { throw 'Agent already installed. Use -Update or the local uninstaller before re-enrolling.' }
 if ((Test-Path -LiteralPath $directory) -and ((Get-Item -LiteralPath $directory).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
     throw 'The agent directory cannot be a reparse point.'
 }
@@ -88,7 +103,7 @@ if ($systemRunner) {
     }
     Set-Acl -LiteralPath $directory -AclObject $acl
 }
-foreach ($file in 'Launch-Agent.js','Launch-Agent.js.new','Runner.ps1','Runner.ps1.new','Transport.ps1','Transport.ps1.new','Inventory.ps1','Inventory.ps1.new','runner.json','runner.json.new','runner.lock') {
+foreach ($file in 'Launch-Agent.js','Launch-Agent.js.new','Runner.ps1','Runner.ps1.new','Transport.ps1','Transport.ps1.new','Inventory.ps1','Inventory.ps1.new','runner.json','runner.json.new','runner.lock','patchplan-windows-inventory.exe','patchplan-windows-inventory.exe.new') {
     $target = Join-Path $directory $file
     if ((Test-Path -LiteralPath $target) -and ((Get-Item -LiteralPath $target).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw 'Agent files cannot be reparse points.'
@@ -108,21 +123,35 @@ if ($Update) {
     }
     if ($changeSettings) { $settings | Add-Member -NotePropertyName tlsPolicy -NotePropertyValue $TlsPolicy -Force }
 } else {
-    $secret = if ($EnrollmentSecret) { $EnrollmentSecret } else { Read-Host 'Enrollment code or Home agent token' -AsSecureString }
+    $secret = if ($EnrollmentSecret) { $EnrollmentSecret } else { Read-Host 'One-time enrollment code' -AsSecureString }
     $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secret)
     try { $token = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr) }
     finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }
-    if ($token -cnotmatch '^(enroll-)?[a-f0-9]{64}$') { throw 'Invalid agent token.' }
+    if ($token -cnotmatch '^enroll-[a-f0-9]{64}$') { throw 'Invalid agent token.' }
 
     $certPath = ''
     if ($token.StartsWith('enroll-')) {
-        if ($Server.Scheme -ne 'https' -or ($CertificateThumbprint -replace '\s','') -notmatch '^[a-f0-9A-F]{40}$') {
-            throw 'Enrollment requires HTTPS and a device certificate thumbprint.'
-        }
+        if ($Server.Scheme -ne 'https') { throw 'Enrollment requires HTTPS.' }
         $store = if ($systemRunner) { 'LocalMachine' } else { 'CurrentUser' }
+        if (-not $CertificateThumbprint) {
+            $now = Get-Date
+            $candidates = @(Get-ChildItem "Cert:\$store\My" | Where-Object {
+                $_.HasPrivateKey -and $_.NotBefore -le $now -and $_.NotAfter -gt $now -and
+                ($_.EnhancedKeyUsageList.ObjectId -contains '1.3.6.1.5.5.7.3.2')
+            })
+            if ($candidates.Count -ne 1) {
+                $candidates | Format-Table Subject, Issuer, Thumbprint, NotAfter | Out-Host
+                throw 'Expected one valid client authentication certificate. Provision a trusted device certificate or specify -CertificateThumbprint.'
+            }
+            $CertificateThumbprint = $candidates[0].Thumbprint
+        }
+        if (($CertificateThumbprint -replace '\s','') -notmatch '^[a-f0-9A-F]{40}$') { throw 'Invalid certificate store thumbprint.' }
         $certPath = "Cert:\$store\My\" + ($CertificateThumbprint -replace '\s','')
         $certificate = Get-Item -LiteralPath $certPath
         if (-not $certificate.HasPrivateKey) { throw 'The device certificate must have an accessible private key.' }
+    }
+    if ($token.StartsWith('enroll-')) {
+        if ($Server.Scheme -ne 'https') { throw 'Enrollment requires HTTPS.' }
         $credentials = Invoke-PatchplanRequest -Server $Server -Operation enroll -Payload @{channel=$Channel} `
             -Token $token -TlsPolicy $TlsPolicy -CertPath $certPath
         if ($credentials.channel -ne $Channel -or $credentials.token -cnotmatch '^[a-f0-9]{64}$') {
@@ -130,8 +159,8 @@ if ($Update) {
         }
         $token = $credentials.token
     }
-    $settings = @{url=$Server.GetLeftPart([UriPartial]::Authority);token=$token;channel=$Channel;acceptEulas=[bool]$AcceptWindowsUpdateEulas
-        wingetSystem=[bool]$WinGetSystem;acceptWinget=[bool]$AcceptWinGetAgreements;allowHttp=[bool]$AllowHttp;certPath=$certPath;tlsPolicy=$TlsPolicy}
+    $settings = @{profile=$AgentProfile.ToLowerInvariant();allowPatch=($systemRunner -and $AgentProfile -ne 'Inventory');allowPatchAll=[bool]$AllowPatchAll;allowReboot=[bool]$AllowReboot;url=$Server.GetLeftPart([UriPartial]::Authority);token=$token;channel=$Channel;acceptEulas=[bool]$AcceptWindowsUpdateEulas
+        wingetSystem=[bool]$WinGetSystem;acceptWinget=[bool]$AcceptWinGetAgreements;certPath=$certPath;tlsPolicy=$TlsPolicy}
     Remove-Variable token
 }
 
@@ -161,6 +190,11 @@ try {
     }
     $lock = [IO.File]::Open((Join-Path $directory 'runner.lock'),[IO.FileMode]::OpenOrCreate,
         [IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+    if ($Update) {
+        foreach ($pending in 'pending.json','pending-go.json') {
+            if (Test-Path -LiteralPath (Join-Path $directory $pending)) { throw 'Resolve the pending journal before upgrading.' }
+        }
+    }
     if (-not $systemRunner) {
         # Use the GUI script host so Task Scheduler never starts a console executable directly.
         $launcherSource = @'
@@ -190,6 +224,11 @@ WScript.Quit(shell.Run(args.join(" "), 0, true));
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination ($target + '.new') -Force
         Move-Item -LiteralPath ($target + '.new') -Destination $target -Force
     }
+    if (Test-Path -LiteralPath $helper -PathType Leaf) {
+        $target = Join-Path $directory 'patchplan-windows-inventory.exe'
+        Copy-Item -LiteralPath $helper -Destination ($target + '.new') -Force
+        Move-Item -LiteralPath ($target + '.new') -Destination $target -Force
+    }
     if ($changeSettings) {
         $settings | ConvertTo-Json | Set-Content -LiteralPath ($config + '.new') -Encoding UTF8
         Move-Item -LiteralPath ($config + '.new') -Destination $config -Force
@@ -199,14 +238,15 @@ WScript.Quit(shell.Run(args.join(" "), 0, true));
     } else {
         $repetition = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
         $taskSettings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Hours 12) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+        if ($DeferStart) { $taskSettings.Enabled = $false }
         Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($initialTrigger,$repetition) -Settings $taskSettings -Principal $principal -Force | Out-Null
-        if ($existing -and -not $wasEnabled) { Disable-ScheduledTask -TaskName $taskName | Out-Null }
+        if ($DeferStart -or ($existing -and -not $wasEnabled)) { Disable-ScheduledTask -TaskName $taskName | Out-Null }
     }
 } finally {
     if ($lock) { $lock.Dispose() }
-    if ($paused) { Enable-ScheduledTask -TaskName $taskName | Out-Null }
+    if ($paused -and -not $DeferStart) { Enable-ScheduledTask -TaskName $taskName | Out-Null }
 }
-if (-not $existing -or $wasEnabled) { Start-ScheduledTask -TaskName $taskName }
+if (-not $DeferStart -and (-not $existing -or $wasEnabled)) { Start-ScheduledTask -TaskName $taskName }
 Write-Output ("Agent task: {0}" -f $taskName)
 Write-Output ("Local diagnostic log: {0}" -f (Join-Path $directory 'runner.log'))
 Write-Output 'Check Last contact in Patchplan to confirm registration and agent connectivity.'

@@ -41,10 +41,11 @@ export async function restore(root,name){
   try{
     db.exec(`BEGIN;
       UPDATE schedule_plan SET cancelled=1,next_due=NULL;
-      UPDATE schedule_result SET state='cancelled',finished=unixepoch()*1000 WHERE state='waiting';
-      UPDATE schedule_result SET state='unknown',finished=unixepoch()*1000 WHERE state='running';
+      UPDATE schedule_result SET state='cancelled',finished=unixepoch()*1000,reservation=NULL WHERE state='waiting';
+      UPDATE schedule_result SET state='unknown',finished=unixepoch()*1000,reservation=NULL WHERE state='running';
       UPDATE report_definition SET enabled=0,next_due=NULL;
       UPDATE schedule_runner SET update_requested=NULL;
+      DELETE FROM agent_enrollment;
       COMMIT;`);
   }finally{db.close();}
   verify(target);

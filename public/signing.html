@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Agent signing · Patchplan</title>
+  <title>Agent trust &amp; distribution · Patchplan</title>
   <script src="/theme.js"></script>
   <link rel="stylesheet" href="/styles.css">
-  <script type="module" src="/navigation.js?v=2.0.158"></script>
-  <script type="module" src="/signing.js?v=2.0.158"></script>
+  <script type="module" src="/navigation.js?v=3.0.0"></script>
+  <script type="module" src="/signing.js?v=3.0.0"></script>
 </head>
 <body data-page="signing">
   <div class="shell">
@@ -15,16 +15,59 @@
     <div class="workspace">
       <header id="topbar"></header>
       <main id="content">
-<div class="page-head"><div><h1>Agent signing</h1><p>Approve externally signed releases for this instance. Private keys stay with the signer.</p></div><button class="button" id="refresh">Refresh</button></div>
+<div class="page-head"><div><h1>Agent trust &amp; distribution</h1><p>Verify releases and control distribution. Private keys stay outside Patchplan.</p></div><button class="button" id="refresh">Refresh</button></div>
 <p id="notice" role="status"></p>
 <div id="signing" hidden>
-<section class="panel inventory"><h2>Trust policy</h2><label>Signing profile <select id="profile"></select></label><p id="policy"></p><p id="keys"></p>
+<section class="panel inventory">
+<div class="page-head"><h2>Release overview</h2><button class="button" id="setup">Organization trust setup</button></div>
+<div id="summary"></div><div id="officialStatus" hidden></div><p id="connections"></p><div id="invite"></div>
+<form id="wizard" hidden>
+<h3 id="stepTitle"></h3>
+<fieldset>
+<legend>Choose a policy</legend>
+<label>Security policy<select name="tier"><option>Managed</option><option>Enterprise Strict</option></select></label>
+<label>Profile<input name="profile" required pattern="[a-zA-Z0-9_\-]{1,48}" value="prod"></label>
+<label><input type="checkbox" id="tufRequired" name="tufRequired"> Require independently provisioned TUF trust (install trust files on agents before enabling)</label>
+<p>Managed requires an independently verified release. Enterprise Strict also requires independent build evidence, two human approvals and a pilot.</p>
+</fieldset>
+<fieldset hidden><legend>Signing environment</legend>
+<label>Provider<select name="provider"><option>External</option><option>PKCS11</option><option>Store</option><option>Vault</option><option>Manual</option></select></label>
+<label>Release public key (raw Ed25519, base64)<input name="key" autocomplete="off"></label>
+<label>Independent builder public key<input name="builder" autocomplete="off"></label>
+<p>Enter only public keys verified through a separate channel. Provider credentials remain on the signing worker.</p></fieldset>
+<fieldset hidden><legend>Connect signer</legend>
+<label>Workload identity<input name="service" value="svc:signer"></label>
+<label>Deployment identity<input name="deploy" value="svc:deploy"></label>
+<label>Approved Git commit<input name="commit"></label>
+<label>Approved image SHA-256<input name="image"></label>
+<p>Configure mTLS or OIDC at the gateway. Verify the service identity and fingerprint after mounting the policy.</p></fieldset>
+<fieldset hidden><legend>Reviewers</legend>
+<label>Named administrator IDs, comma separated<input name="reviewers" placeholder="alice,bob"></label>
+<label>Approval lifetime in days<input type="number" min="1" max="365" name="days" value="90"></label>
+<label><input name="publish" type="checkbox"> Publish to pilots on second strict approval</label>
+<label><input name="renew" type="checkbox"> Renew identical releases within the existing approval period</label>
+<p>Require MFA and unique personal IDs at the gateway. Automation cannot approve or publish.</p></fieldset>
+<fieldset hidden><legend>Distribution</legend>
+<label>Platform<select name="target"><option>linux-amd64</option><option>linux-arm64</option><option>windows-amd64</option></select></label>
+<label>Hosts per batch<input name="batch" type="number" min="1" max="1000" value="10"></label>
+<label>Observation minutes<input name="minutes" type="number" min="1" max="1440" value="30"></label>
+<div id="scopeHosts"></div><p>Include pilot hosts in scope. Strict profiles allow only configured targets. Merge additional targets in the external policy before activation.</p></fieldset>
+<fieldset hidden><legend>Review and validate</legend>
+<p>This creates a new single-profile policy draft. Review it outside Patchplan before deployment. Existing settings remain unchanged. After installation, run the signer with -validate for a real signing test without publication.</p>
+<pre id="draft"></pre></fieldset>
+<p role="alert" id="setupError"></p>
+<div class="filter-bar"><button type="button" class="button" id="back">Back</button><button type="button" class="button" id="next">Next</button><button type="button" class="button" id="cancel">Cancel</button></div>
+</form></section>
+<section class="panel inventory"><h2>Trust policy</h2><label>Signing profile <select id="profile"></select></label><p id="policy"></p><p id="keys"></p><div class="filter-bar"><button class="button" id="pause"></button><button class="button" id="events">Export audit chain</button></div>
 <p>Provision trust separately on each endpoint. The server cannot confirm local enforcement from a heartbeat.</p></section>
-<section class="panel inventory"><h2>Agent releases</h2>
+<section class="panel inventory" id="organizationReleases"><h2>Organization releases</h2>
 <div class="filter-bar"><select id="target" aria-label="Platform"><option>linux-amd64</option><option>linux-arm64</option><option>windows-amd64</option></select>
-<button class="button" id="export">Export signing package</button>
+<button type="button" class="button" id="createRequest">Request signing</button>
+<button type="button" class="button" id="validate">Validate package</button><input id="dryFile" type="file" accept=".json" hidden>
+<button class="button" id="export">Export request hashes</button>
 <label class="button">Import signed JSON<input type="file" id="import" accept=".json" hidden></label></div>
-<p>Windows requires an additional Authenticode check on the host. Verification here covers the release manifest and file hashes.</p>
-<div id="releases"></div></section>
+<p>Signing requires an independent reviewed build; this server exports hashes, not agent code. Windows requires an additional Authenticode check on the host. Verification here covers the release manifest and file hashes.</p>
+
+<p id="requests"></p><div id="reviewPanel" hidden></div><div id="releases"></div></section>
 <section class="panel inventory"><div class="page-head"><h2>Reported local policies</h2><button class="button" id="report">Export JSON</button></div><div id="agents"></div></section>
 </div></main></div></div></body></html>

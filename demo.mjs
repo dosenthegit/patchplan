@@ -137,8 +137,9 @@ function seed(time) {
       const system={hostname:host.name,arch:'x86_64',cpu:'Intel Xeon Virtual CPU',cores:4+index%4,ram:16*2**30,
         diskName:host.os==='Windows'?'C:':'/',diskTotal:128*2**30,diskFree:(73+index%13)*2**30,
         ips:['192.0.2.'+(index+10)],boot:received-4*24*hour,...snapshot.system};
-      const {token}=api('/api/schedule/runner',{host:host.id,channel});
-      api('/api/runner/poll',{inventory:{...snapshot,system,total:snapshot.updates.length,repoState:'ok',updateState:partial?'partial':'ok',
+      const code=api('/api/schedule/runner',{host:host.id,channel}).token;
+      const {token}=api('/api/runner/enroll',{channel},code);
+      api('/api/runner/poll',{agentVersion:'3.0.0',inventory:{...snapshot,system,total:snapshot.updates.length,repoState:'ok',updateState:partial?'partial':'ok',
         notes:partial?['This sample scan returned partial results.']:[]}},token);
     }
   });

@@ -59,3 +59,19 @@ agents/go/patchplan-agent
 /signing-out/
 *.pfx
 *.p12
+
+# External release and approval artifacts
+/candidates/
+*.packet.json
+*.candidate.json
+*.sig
+*.asc
+*.msi
+*.deb
+*.rpm
+*.apk
+/approval.json
+/guard/guard
+/tuf/tuf
+
+/dist-native/

@@ -32,6 +32,7 @@ switch ($GoWorker) {
         id='12345678-1234-1234-1234-123456789012'
         reservation='0123456789abcdef0123456789abcdef'
         action='windows-update'
+        packages=@()
         deadline=[DateTimeOffset]::UtcNow.AddMinutes(2).ToUnixTimeMilliseconds()
     } | ConvertTo-Json -Compress
     $offer | & $Executable --run-job $powershell $adapter $config windows-update

@@ -1,0 +1,153 @@
+#!/usr/bin/python3 -I
+"""Local deployment tool. Install independently of the Patchplan server."""
+import argparse,fcntl,os,platform,re,subprocess,tempfile,time,json,shutil
+from pathlib import Path
+from urllib.parse import urlsplit
+C=Path('/etc/patchplan-agent')
+S=Path('/var/lib/patchplan-agent')
+U=Path('/usr/share/patchplan-agent')
+P='patchplan-agent-release'
+TRUST='/usr/local/lib/patchplan-trust/patchplan-tuf'
+def fail(msg):raise SystemExit(msg)
+def run(*args):
+ return subprocess.run(args,check=True,text=True,stdout=subprocess.PIPE,timeout=600).stdout
+def read(p):return json.loads(p.read_bytes())
+def write(p,data):
+ with tempfile.NamedTemporaryFile(dir=p.parent,delete=False) as t:
+  t.write(json.dumps(data).encode());t.flush();os.fsync(t.fileno())
+ os.replace(t.name,p)
+def version(v):
+ if not re.fullmatch(r'(0|[1-9][0-9]{0,5})(\.(0|[1-9][0-9]{0,5})){2}',v):fail('Invalid approval version')
+ return tuple(map(int,v.split('.')))
+def origin(s):
+ if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}',s) or '..' in s:fail('Invalid GitHub project')
+ return s
+def repository(url):
+ if not re.fullmatch(r'https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9_./-]*)?',url) or '..' in url or not urlsplit(url).hostname:fail('Invalid repository')
+ return url.rstrip('/')
+def choose(config,sources):
+ route=config['route']
+ if route=='github':return 'github'
+ if route=='auto':return 'repository' if sources else 'github'
+ if route!='repository' or set(sources)!={repository(config['url'])}:fail('Expected one matching registered repository')
+ return route
+def native(config,check_only=False):
+ if config['route']=='github':return 'github'
+ if shutil.which('apt-get'):
+  run('apt-get','-o','APT::Update::Error-Mode=any','update')
+  rows=run('apt-cache','madison',P).splitlines()
+  urls=[r.split('|')[2].strip().split()[0] for r in rows if r.strip()]
+  cmd=['apt-get','install','--only-upgrade','-y',P]
+ elif shutil.which('apk'):
+  run('apk','update')
+  rows=run('apk','policy',P).splitlines()
+  urls=[r.strip() for r in rows if r.startswith('    ') and r.strip() and r.strip()!='lib/apk/db/installed']
+  cmd=['apk','upgrade',P]
+ elif shutil.which('dnf'):
+  rows=run('dnf','-q','--refresh','--setopt=*.skip_if_unavailable=False','repoquery','--available','--location',P).splitlines()
+  urls=[r for r in rows if r.strip()]
+  if config['route']=='repository':
+   root=repository(config['url'])
+   if any(not u.startswith(root+'/') for u in urls):fail('Unexpected RPM source')
+   urls=[root for u in urls]
+  cmd=['dnf','-y','--setopt=gpgcheck=1','upgrade',P]
+ else:fail('Unsupported package manager')
+ route=choose(config,[repository(u) for u in urls])
+ if route=='repository' and not check_only:run(*cmd)
+ return route
+def fetch(project,v,work):
+ arch={'x86_64':'amd64','aarch64':'arm64','arm64':'arm64'}[platform.machine()]
+ name='linux-'+arch+'.packet.json'
+ for ext,limit in [('',67108864),('.asc',65536)]:
+  url='https://github.com/'+origin(project)+'/releases/download/v'+v+'/'+name+ext
+  run('curl','-q','--fail','--silent','--show-error','--proto','=https','--proto-redir','=https','--location','--max-redirs','3','--max-time','180','--max-filesize',str(limit),'-o',work/(name+ext),url)
+ return work/name
+def main():
+ if os.geteuid()!=0:fail('Root required')
+ os.umask(0o077);os.environ.clear();os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin',HOME='/root',LC_ALL='C',DEBIAN_FRONTEND='noninteractive')
+ ap=argparse.ArgumentParser(allow_abbrev=False);ap.add_argument('action',choices=['register','self-update','timer','startup'])
+ opts=ap.add_mutually_exclusive_group()
+ opts.add_argument('--auto',action='store_true');opts.add_argument('--github-release',action='store_true');opts.add_argument('--package-repository',type=repository)
+ ap.add_argument('--project',type=origin);ap.add_argument('--server');ap.add_argument('--cert');ap.add_argument('--key');ap.add_argument('--ca')
+ ap.add_argument('--profile',choices=['inventory','managed','restricted'],default='inventory')
+ ap.add_argument('--allow-patch-all',action='store_true');ap.add_argument('--allow-reboot',action='store_true')
+ ap.add_argument('--guard-window',nargs=2,type=int,metavar=('START_UTC','END_UTC'));ap.add_argument('--guard-approval-key',default='')
+ args=ap.parse_args()
+ register=args.action=='register'
+ if (args.allow_patch_all or args.allow_reboot) and args.profile=='inventory':fail('Maintenance flags require Managed or Restricted')
+ if not register and len(os.sys.argv)!=2:fail('Route parameters are registration-only')
+ if args.guard_window and (args.profile=='inventory' or not 0<=args.guard_window[0]<args.guard_window[1]<=1440):fail('Invalid local Guard window or profile')
+ if args.guard_approval_key and (not args.guard_window or args.profile!='restricted'):fail('Independent approval key requires Restricted and a Guard window')
+ if args.guard_window and args.profile=='restricted' and not args.guard_approval_key:fail('Restricted requires an independent approval public key')
+ if args.guard_window and not Path('/usr/local/libexec/patchplan-guard').is_file():fail('Independently install the verified Guard first')
+ if args.guard_window and os.path.lexists('/etc/patchplan-guard/linux.json'):fail('Existing Guard policy is retained; use independent local review to change permissions')
+ if not register and not (C/'native.json').exists():return
+ if not C.is_dir():fail('Install the local controller first')
+ S.mkdir(mode=0o700,exist_ok=True)
+ lock=(C/'native.lock').open('a')
+ try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+ except BlockingIOError:
+  if args.action=='startup':return
+  fail('Local controller busy')
+ config=C/'native.json';marker=S/'release-check.request';done=C/'native-installed.json'
+ packet=U/'release.packet.json'
+ if register:
+  if config.exists() or (C/'runner.json').exists() or not args.server or not args.server.startswith('https://'):fail('Requires an unregistered machine and HTTPS server')
+  cfg=dict(route='github' if args.github_release else 'repository' if args.package_repository else 'auto',url=args.package_repository,project=origin(args.project or 'dosenthegit/patchplan'))
+  if cfg['url']:native(cfg,check_only=True)
+ else:cfg=read(config)
+ if (S/'pending.json').exists():
+  if args.action=='startup':return
+  fail('Maintenance pending')
+ with tempfile.TemporaryDirectory(dir=C) as tmp:
+  work=Path(tmp)
+  approval=C/'approval.json';snapshot=approval.read_bytes();v=json.loads(snapshot)['Version']
+  target=version(v)
+  if done.exists():
+   installed=read(done)
+   if target<version(installed['version']):fail('Rollback denied')
+   if target==version(installed['version']):
+    if installed['manifest']!=json.loads(snapshot)['ManifestSHA256']:fail('Release replacement denied')
+    if not register:marker.unlink(missing_ok=True);return
+  if args.action=='timer':
+   stamp=C/'native-last.json'
+   if stamp.exists() and time.time()-read(stamp)<(3600 if marker.exists() else 86400):return
+   write(stamp,time.time());marker.unlink(missing_ok=True)
+  if args.action=='startup':
+   if cfg['route']=='github' or not packet.exists() or json.loads(read(packet)['manifest'])['version']!=v:return
+  elif not register and native(cfg)=='github':packet=fetch(cfg['project'],v,work)
+  candidate=work/'candidate';shutil.copyfile(packet,candidate)
+  key=C/'previous-release.gpg'
+  if register:key=U/'release.gpg'
+  run('gpgv','--keyring',key,str(packet)+'.asc',candidate)
+  if json.loads(read(candidate)['manifest'])['version']!=v:fail('Package does not match approval')
+  dest=work/'release'
+  run(TRUST,'stage',C/'tuf.json',candidate,approval,dest)
+  if snapshot!=approval.read_bytes():fail('Approval changed')
+  parameters=['--update']
+  if register:
+   parameters=['--profile',args.profile]
+   if args.allow_patch_all:parameters.append('--allow-patch-all')
+   if args.allow_reboot:parameters.append('--allow-reboot')
+   for k in ('cert','key','ca'):
+    if getattr(args,k):parameters.extend(['--'+k,getattr(args,k)])
+   parameters.append(args.server)
+   shutil.copyfile(key,C/'previous-release.gpg')
+   write(config,cfg)
+  if args.action=='startup':os.environ['PATCHPLAN_OPENRC_STARTING']='1'
+  try:subprocess.run(['/bin/bash',dest/'install.sh',*parameters],check=True)
+  except BaseException:
+   if register and not (C/'runner.json').exists():config.unlink()
+   raise
+  if snapshot!=approval.read_bytes():fail('Approval changed during installation; local Guard remains fail closed')
+  guard_policy=Path('/etc/patchplan-guard/linux.json')
+  local_profile=read(C/'runner.json').get('profile','inventory')
+  if local_profile in ('managed','restricted') and (guard_policy.exists() or args.guard_window):
+   guard_args=['/usr/local/sbin/patchplan-configure-guard','--manifest',str(dest/'verified-manifest.json')]
+   if guard_policy.exists():guard_args.append('--refresh')
+   else:
+    guard_args.extend(['--start-utc',str(args.guard_window[0]),'--end-utc',str(args.guard_window[1])])
+    if args.guard_approval_key:guard_args.extend(['--approval-key',args.guard_approval_key])
+   subprocess.run(guard_args,check=True)
+  write(done,dict(version=v,manifest=json.loads(snapshot)['ManifestSHA256']))
+if __name__=='__main__':main()

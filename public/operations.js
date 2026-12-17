@@ -1,9 +1,9 @@
-import {refreshed} from './workspace.js?v=2.0.158';
-import {isDemoMode,jobStatus} from './model.js?v=2.0.158';
+import {refreshed} from './workspace.js?v=3.0.0';
+import {isDemoMode,jobStatus} from './model.js?v=3.0.0';
 const $=id=>document.getElementById(id);
 const esc=v=>String(v??'—').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 import {timeZone} from '/workspace-timezone.js';
-import {operationsTabs} from './workspace.js?v=2.0.158';
+import {operationsTabs} from './workspace.js?v=3.0.0';
 const params=new URLSearchParams(location.search);
 const settings=location.pathname==='/settings';
 const tab=params.get('tab')||(settings?'general':'health');
@@ -116,7 +116,7 @@ function policy(){
   const save=form.querySelector('button.primary');
   form.append(save);
   form.insertAdjacentHTML('afterbegin','<section data-section="agents"><h2>Agent settings</h2>'+field('Inventory interval (hours)','interval',s.interval,'number','min="1" max="12" required')+
-    '<p>Failed or partial update scans retry after one hour. Automatic agent updates · '+(data.autoUpdate?'Enabled':'Disabled')+' (PATCHPLAN_AGENT_AUTO_UPDATE in Compose)</p><a class="button" href="/?threshold=1#agents">Change contact threshold</a></section>');
+    '<p>Failed or partial update scans retry after one hour. Deploy verified agent releases through your external management system.</p>'+(s.locked?'<p>Contact threshold · '+esc(data.serverLock.contactThreshold)+' hours</p>':'<a class="button" href="/?threshold=1#agents">Change contact threshold</a>')+'</section>');
   const smtp=data.smtpInfo;
   const section=form.querySelector('[data-section=notifications]');
   section.insertAdjacentHTML('afterbegin','<div id="smtp-test"><h2>SMTP delivery</h2>'+
@@ -145,12 +145,19 @@ function policy(){
   for(const key of ['teams','windows'])s[key].forEach(r=>addRule(key,r));
   $('addWindow').onclick=()=>addRule('windows');
   $('addTeam').onclick=()=>addRule('teams');
+  if(s.locked){
+    for(const input of form.querySelectorAll('input[name],select[name],textarea[name],#addWindow,#addTeam'))if(!input.closest('#exceptions'))input.disabled=true;
+    for(const button of form.querySelectorAll('#windows button,#teams button'))button.disabled=true;
+    save.hidden=true;
+    const notice=document.createElement('p');notice.className='muted';notice.textContent='Deployment-managed policy. Edit the read-only policy source and recreate the workspace to change settings.';form.prepend(notice);
+  }
   $('backup').onclick=async()=>{
     try{await api({backup:true});$('notice').textContent='Backup verified. Refresh to see the timestamp.';}catch(e){error(e);}
   };
 }
 $('policy').onsubmit=e=>{
   e.preventDefault();
+  if(data.policy.locked)return;
   const f=new FormData(e.target),s={revision:data.policy.revision,restrict:f.has('restrict'),alerts:f.get('alerts')};
   for(const k of ['interval','days','securityDays','keep','backupHours'])s[k]=Number(f.get(k));
   for(const k of ['teams','windows'])s[k]=Array.from($(k).children,line=>{
@@ -248,6 +255,10 @@ function setupSettings(){
   $('health').hidden=true;
   $('subtitle').textContent='Workspace configuration · '+data.timeZone;
   $('general').innerHTML='<h2>General</h2><p>Patchplan '+esc(data.version)+' · '+esc(data.mode)+' mode</p><p>Time zone · '+esc(data.timeZone)+' · PATCHPLAN_TIMEZONE in Docker Compose</p><p>Date format · DD/MM/YYYY · 24-hour clock</p>';
+  const lock=data.serverLock;
+  if(lock){
+    $('general').insertAdjacentHTML('beforeend','<h2>Server protection</h2><p>Server policy · Read-only deployment configuration</p><p>Container startup checks · '+(lock.container?'Passed':'Outside verified container')+'</p><p>Contact threshold · '+esc(lock.contactThreshold)+' hours</p><p>DNS certificate enrollment · '+(lock.dnsEnrollment?'Enabled':'Disabled')+'</p><p class="muted">Policy SHA-256 · '+esc(lock.policySHA256)+'</p><p>Changes require deployment access and a container recreation. This view is diagnostic and cannot attest a compromised process.</p>');
+  }
   const items={general:'General',agents:'Agents',patch:'Patch policies',windows:'Maintenance windows',notifications:'Notifications',access:'Access control',integrations:'Integrations',backup:'Backup'};
   $('integrations')?.remove();
   const panel=document.createElement('section');

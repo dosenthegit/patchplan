@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
 	"testing"
 	"unicode/utf8"
 )
@@ -205,15 +204,10 @@ func TestCgroupDirectoriesIncludeNestedLimitsAndRejectOutOfMountPaths(t *testing
 }
 
 func TestPackageQueryOutputIsNotLimitedToJobLogSize(t *testing.T) {
-	file := filepath.Join(t.TempDir(), "packages")
 	data := "linux-image-6.8.0-155-generic\t1\n" + strings.Repeat("ordinary-package\t1\n", 500)
-	if err := os.WriteFile(file, []byte(data), 0600); err != nil {
-		t.Fatal(err)
-	}
-	output, err := runCommand([]string{"cat", file}, 5*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
+	buffer := boundedCommandOutput{limit:commandOutputLimit}
+	if _,err:=buffer.Write([]byte(data));err!=nil{t.Fatal(err)}
+	output := strings.TrimRight(buffer.String(),"\r\n")
 	if output != strings.TrimSuffix(data, "\n") {
 		t.Fatalf("package query returned %d bytes, want %d", len(output), len(data)-1)
 	}
@@ -263,4 +257,44 @@ func TestReleaseProof(t *testing.T) {
  }{if err==nil{t.Fatal("invalid update accepted")}}
  p.Deny=[]string{"good"}
  if p.verify(proof,"2.0.158","amd64","good",10)==nil{t.Fatal("revoked digest accepted")}
+}
+
+
+func TestLocalCommandBoundary(t *testing.T) {
+ allowed:=[][]string{
+ {"apt-get","-o","APT::Update::Error-Mode=any","-o","Acquire::Retries=0","update"},
+ {"apt-get","-y","-o","Dpkg::Options::=--force-confold","--no-remove","--only-upgrade","install","--","curl:amd64"},
+ {"dnf","--exclude=curl","-y","--refresh","upgrade","openssl.x86_64"},
+ {"zypper","--non-interactive","--no-refresh","update","curl.x86_64"},
+ {"apk","upgrade","--","curl"},
+ {"shutdown","-r","+1","Scheduled Patchplan restart"},
+ {"apt-cache","policy","curl"},
+ }
+ for _,args:=range allowed{if !authorizedCommand(args){t.Errorf("valid command rejected: %q",args)}}
+ denied:=[][]string{
+ {"systemctl","disable","--now","patchplan-agent-go.timer"}, {"userdel","patchplan-scan"},
+ {"sh","-c","id"}, {"bash","-c","id"}, {"curl","https://example.test/script"},
+ {"apt-get","-y","install","curl"}, {"apt-get","-o","APT::Update::Pre-Invoke::=id","update"},
+ {"apt-get","-y","-o","Dpkg::Options::=--force-confold","--no-remove","--only-upgrade","install","--","curl-"},
+ {"dnf","-y","--refresh","upgrade","--allowerasing"},
+ {"zypper","--non-interactive","--no-refresh","update","https://example.test/pkg.rpm"},
+ {"apk","upgrade","--","curl;id"}, {"systemctl","disable","--now","sshd.service"},
+ {"userdel","root"}, {"shutdown","-h","now"}, {"apt-cache","policy","--help"},
+ }
+ for _,args:=range denied{if authorizedCommand(args){t.Errorf("unsafe command accepted: %q",args)}}
+ for _,candidate:=range []job{{Action:"shell",Packages:[]string{}},{Action:"linux"},{Action:"linux",Packages:[]string{"curl-"}},{Action:"reboot",Packages:[]string{"curl"}}}{if validOffer(candidate){t.Errorf("unsafe offer accepted: %+v",candidate)}}
+ if !validOffer(job{Action:"linux",Packages:[]string{}}){t.Fatal("explicit update-all rejected")}
+ disabled:=false
+ c:=config{URL:"https://patchplan.example",AllowPatch:&disabled}
+ if c.permits("linux")||c.permits("shell")||c.permits("reboot"){t.Fatal("local permissions not respected")}
+ c.URL="http://localhost"
+ if c.permits("reboot")||c.permits("agent-update"){t.Fatal("HTTP allowed a remote mutation")}
+}
+
+func TestTargetedPolicy(t *testing.T) {
+ disabled:=false
+ enabled:=true; c:=config{URL:"https://example.test",Profile:"managed",AllowPatch:&enabled,AllowPatchAll:&disabled}
+ if c.permitsJob(job{Action:"linux",Packages:[]string{}}) || !c.permitsJob(job{Action:"linux",Packages:[]string{"curl"}}){t.Fatal("targeted policy failed")}
+ c.AllowPatch=&disabled
+ if c.permitsJob(job{Action:"linux",Packages:[]string{"curl"}}){t.Fatal("patch permission bypassed")}
 }

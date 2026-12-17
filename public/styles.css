@@ -426,3 +426,21 @@ body[data-page="signing"] #signing[hidden] { display:none }
 #signing .filter-bar { flex-wrap:wrap }
 #signing .table-wrap { overflow:auto }
 #signing td button { margin:2px; text-transform:capitalize }
+#signing #summary {display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}
+#summary>div,#wizard fieldset,#reviewPanel {padding:14px;border:1px solid var(--border,#506075);border-radius:8px;min-width:0}
+#summary strong {display:block;margin-top:6px}
+#wizard label {display:grid;gap:6px;margin:12px 0;max-width:620px}
+#wizard label:has(input[type=checkbox]){display:flex;align-items:center}
+#wizard input:not([type=checkbox]),#wizard select {width:100%;min-width:0}
+#wizard pre {white-space:pre-wrap;overflow-wrap:anywhere}
+#wizard .filter-bar {padding:12px 0 0}
+#reviewPanel td:last-child {overflow-wrap:anywhere;white-space:normal}
+#reviewPanel button {text-transform:capitalize}
+
+#permission-detail {min-width:0;max-width:100%;overflow-wrap:anywhere}
+#permission-detail h3 {display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;margin:1.2rem 0 .4rem}
+#permission-detail p {margin:.55rem 0;font-size:.875rem;line-height:1.45}
+#permission-detail .table-wrap {overflow:auto;max-width:100%}
+#permission-detail .permissions-table {min-width:0;width:100%}
+#permission-detail .permissions-table :is(td,th) {padding:.52rem .35rem;white-space:normal}
+#permission-detail .permissions-table .tag {white-space:nowrap}

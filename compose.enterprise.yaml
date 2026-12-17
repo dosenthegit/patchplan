@@ -1,0 +1,38 @@
+services:
+  workspace:
+    build: .
+    image: "${PATCHPLAN_ENTERPRISE_IMAGE:-patchplan-enterprise:3.0.0-local}"
+    init: true
+    user: "1000:1000"
+    pids_limit: 128
+    ports:
+      - "${PATCHPLAN_LISTEN_IP:-${PATCHMON_LISTEN_IP:-127.0.0.1}}:${PATCHPLAN_PORT:-${PATCHMON_PORT:-8087}}:3000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    environment:
+      PATCHPLAN_TIMEZONE: "${PATCHPLAN_TIMEZONE:?Set PATCHPLAN_TIMEZONE to an IANA time zone}"
+      PATCHPLAN_SECURITY_MODE: "enterprise"
+      PATCHPLAN_GATEWAY_SECRET: "${PATCHPLAN_GATEWAY_SECRET:-}"
+      PATCHPLAN_GATEWAY_SECRET_FILE: "${PATCHPLAN_GATEWAY_SECRET_FILE:-}"
+      PATCHPLAN_ORIGIN: "${PATCHPLAN_ORIGIN:-${PATCHMON_ORIGIN:-}}"
+      PATCHPLAN_SIGNING_POLICY_FILE: "${PATCHPLAN_SIGNING_POLICY_FILE:-}"
+      PATCHPLAN_OFFICIAL_TRUST_POLICY_FILE: "${PATCHPLAN_OFFICIAL_TRUST_POLICY_FILE:-}"
+      PATCHPLAN_TRIVY_CA_FILE: "${PATCHPLAN_TRIVY_CA_FILE:-}"
+      PATCHPLAN_AGENT_ORIGIN: "${PATCHPLAN_AGENT_ORIGIN:-}"
+      PATCHPLAN_SMTP_HOST: "${PATCHPLAN_SMTP_HOST:-}"
+      PATCHPLAN_SMTP_PORT: "${PATCHPLAN_SMTP_PORT:-}"
+      PATCHPLAN_SMTP_MODE: "${PATCHPLAN_SMTP_MODE:-starttls}"
+      PATCHPLAN_SMTP_FROM_NAME: "${PATCHPLAN_SMTP_FROM_NAME:-}"
+      PATCHPLAN_SMTP_FROM: "${PATCHPLAN_SMTP_FROM:-}"
+      PATCHPLAN_SMTP_USER: "${PATCHPLAN_SMTP_USER:-}"
+      PATCHPLAN_SMTP_PASSWORD: "${PATCHPLAN_SMTP_PASSWORD:-}"
+      PATCHPLAN_SMTP_PASSWORD_FILE: "${PATCHPLAN_SMTP_PASSWORD_FILE:-}"
+    volumes:
+      - workspace-data:/data
+    restart: unless-stopped
+
+volumes:
+  workspace-data:

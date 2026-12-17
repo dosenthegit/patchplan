@@ -1,3 +1,5 @@
+import {signingExportMetadata} from './signing-boundary.mjs';
+import {tufRepository} from './tuf-repository.mjs';
 import {signing} from './signing.mjs';
 import {sbom} from './integrations/sbom.mjs';
 import {bridge,project} from "./integration-export.mjs";
@@ -6,19 +8,19 @@ import { timeZone } from './timezone.mjs';
 import { windowsInventory } from './windows-central.mjs';
 import { scanPackageEvidence } from './trivy-central.mjs';
 import { existsSync, readFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import {createServer} from 'node:http';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import worker from './dist/server/index.js';
 import { scheduler, InputError } from './schedule.mjs';
 import { reports } from './reports.mjs';
 import { demoApi } from './demo.mjs';
-import { agentBootstrap, agentBundle, goAgentBinary, downloadProxyContext, matchesHostAddress } from './agent-download.mjs';
 import { security, securityMode } from './security.mjs';
-import { homeLogin } from './home-login.mjs';
+import { verifyContainer, loadServerPolicy } from './server-lock.mjs';
 
 process.umask(0o077);
-const version=JSON.parse(readFileSync(new URL('./package.json',import.meta.url),'utf8')).version;
+const boundary=verifyContainer();
+const {version,agentVersion}=JSON.parse(readFileSync(new URL('./package.json',import.meta.url),'utf8'));
 console.log(`Starting Patchplan v${version}.`);
 const mode = securityMode(process.env.PATCHPLAN_SECURITY_MODE);
 console.log(`Patchplan security mode: ${mode}.`);
@@ -26,8 +28,8 @@ const maxBodyBytes = 1_800_000;
 const configuredOrigins = new Map();
 for (const value of (process.env.PATCHPLAN_ORIGIN || process.env.PATCHMON_ORIGIN || '').split(',').map(value => value.trim()).filter(Boolean)) {
   const url = new URL(value);
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.href !== url.origin + '/') {
-    throw new Error('PATCHPLAN_ORIGIN must contain HTTP(S) origins without paths.');
+  if (url.protocol!=='https:' || url.username || url.password || url.href !== url.origin + '/') {
+    throw new Error('PATCHPLAN_ORIGIN must contain HTTPS origins without paths.');
   }
   if (configuredOrigins.has(url.host) && configuredOrigins.get(url.host) !== url.origin) {
     throw new Error('Each host and port in PATCHPLAN_ORIGIN may use only one protocol.');
@@ -40,27 +42,27 @@ const currentDatabase = join(dataDirectory, 'patchplan.sqlite');
 const previousDatabase = join(dataDirectory, 'patchmon.sqlite');
 const databaseFile = !existsSync(currentDatabase) && existsSync(previousDatabase) ? previousDatabase : currentDatabase;
 const db = new DatabaseSync(databaseFile);
-db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;');
+db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA trusted_schema = OFF;');
 if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rollout_workspace'").get()) {
   const migration = readFileSync(new URL('./drizzle/0000_workspace.sql', import.meta.url), 'utf8');
   db.exec(migration.replace('CREATE TABLE ', 'CREATE TABLE IF NOT EXISTS '));
 }
 
+const serverPolicy=loadServerPolicy(db,process.env.PATCHPLAN_SERVER_POLICY_FILE);
 const access=security(db);
-const home = access.enterprise ? null : homeLogin();
 if (access.enterprise && (!configuredOrigins.size || [...configuredOrigins.values()].some(origin=>!origin.startsWith('https://')))) {
   throw new Error('Enterprise mode requires explicit HTTPS origins.');
 }
 const agentOrigin = process.env.PATCHPLAN_AGENT_ORIGIN?.trim() || '';
-if (agentOrigin && (!/^https?:\/\/(?:[a-z0-9.-]+|\[[a-f0-9:]+\])(?::\d+)?$/i.test(agentOrigin) ||
+if (agentOrigin && (!/^https:\/\/(?:[a-z0-9.-]+|\[[a-f0-9:]+\])(?::\d+)?$/i.test(agentOrigin) ||
     ![...configuredOrigins.values()].includes(agentOrigin))) {
   throw new Error('PATCHPLAN_AGENT_ORIGIN must match one of the PATCHPLAN_ORIGIN values.');
 }
 
-const downloadProxy = downloadProxyContext(process.env.PATCHPLAN_AGENT_TRUSTED_PROXIES);
-const releases=signing(db,version);
-const schedule = scheduler(db,Date.now,{enterprise:access.enterprise,agentRelease:version,
-  autoUpdate:process.env.PATCHPLAN_AGENT_AUTO_UPDATE==='true',runtimeBundle:releases.runtime,goRuntimeBundle:releases.linux,windowsRuntimeArtifact:releases.artifact,signing:releases,centralTrivy:true});
+const releases=signing(db,agentVersion);
+const serveTuf=tufRepository(process.env.PATCHPLAN_TUF_REPOSITORY_DIR);
+const schedule = scheduler(db,Date.now,{agentRelease:agentVersion,
+  signing:releases,centralTrivy:true,serverPolicy});
 const trivyPending = new Set();
 async function scanNextTrivy(platform) {
   if (trivyPending.has(platform)) return;
@@ -99,12 +101,13 @@ const clock = setInterval(() => {
   for (const platform of ['linux','windows']) {
     scanNextTrivy(platform).catch(error=>console.error('Central scan:',error.message));
   }
+  try { releases.tick(); } catch(error){console.error("Release observation:",error.message)}
   try { schedule.tick(); tasks.tick(); }
   catch (error) { console.error('Scheduler:', error.message); }
 }, 10_000);
 clock.unref();
 
-const env = { homeSignIn:Boolean(home), isRemoving: id=>Boolean(db.prepare('SELECT 1 FROM host_removal WHERE host=?').get(id)), DB: {
+const env = { contactThreshold:serverPolicy.contactThreshold, isRemoving: id=>Boolean(db.prepare('SELECT 1 FROM host_removal WHERE host=?').get(id)), DB: {
   prepare(sql) {
     const statement = db.prepare(sql);
     return {
@@ -123,18 +126,6 @@ function fail(res, status, message, code) {
   res.end(JSON.stringify({message,code}));
 }
 
-const downloadDenials = {
-  proxy_not_trusted:'The immediate proxy IP is not in PATCHPLAN_AGENT_TRUSTED_PROXIES.',
-  proxy_https_header_invalid:'The trusted proxy must send X-Forwarded-Proto: https.',
-  proxy_client_ip_invalid:'The trusted proxy must send a valid client IP as the last X-Forwarded-For entry.',
-  host_source_mismatch:'The client IP does not match the registered host IP or DNS address.',
-  host_address_changed:'The registered host address changed during the request.'
-};
-
-function denyHomeDownload(res,code,peer,source) {
-  console.warn('Patchplan agent download denied',JSON.stringify({code,proxyPeer:peer || undefined,clientIp:source}));
-  return fail(res,403,downloadDenials[code],code);
-}
 
 function respond(res,result,{ demo = false } = {}) {
   const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'};
@@ -158,54 +149,33 @@ const server = createServer({ headersTimeout:15_000, requestTimeout:45_000, maxH
       return fail(res, 400, 'Invalid Host header.');
     }
     const key = requestHost.toLowerCase();
-    let origin = configuredOrigins.get(key);
-    if (!configuredOrigins.size) {
-      const host = new URL('http://' + key);
-      if (['127.0.0.1', 'localhost', '[::1]'].includes(host.hostname)) origin = host.origin;
-    }
+    const origin = configuredOrigins.get(key);
     if (!origin) return fail(res, 421, 'The request host does not match the configured workspace address.');
     if (!req.url?.startsWith('/') || req.url.startsWith('//') || req.url.includes('\\')) {
       return fail(res, 400, 'Invalid path.');
     }
     const url = new URL(req.url, origin);
     if (url.pathname !== req.url.split('?')[0]) return fail(res, 400, 'Invalid path.');
+    if(serveTuf(req,res,url,origin))return;
     const linuxBootstrap = url.pathname==='/api/schedule/agent-bootstrap/Get-PatchplanAgent.sh';
-    const bootstrapLink = home && linuxBootstrap && req.method==='GET' && home.acceptsBootstrap(url.searchParams.get('ticket'),origin);
     const isSchedule = /^\/api\/(schedule|runner)(\/|$)/.test(url.pathname);
     const isDownload = url.pathname==='/api/runner/download';
     const isGoBinaryDownload = url.pathname==='/api/runner/go-binary';
     const isGoStage = url.pathname==='/api/runner/go-stage';
     const isRunner = isDownload || isGoBinaryDownload || isGoStage || ['/api/runner/poll','/api/runner/report','/api/runner/enroll'].includes(url.pathname);
-    if (home && !isRunner) {
-      if (!home.allowsOrigin(origin)) return fail(res,403,'Home console access requires HTTPS outside loopback.');
-      if (['/login','/logout'].includes(url.pathname)) return await home.handle(req,res,url,origin);
-    }
     const isReport = /^\/api\/reports(\/|$)/.test(url.pathname);
-    let fingerprint='', principal, auditSubject='', session;
+    let fingerprint='', principal, auditSubject='', certificate;
     if (isRunner) {
       if (req.method!=='POST') return fail(res,405,'Method not allowed.');
-      fingerprint=access.agent(req.headers,origin);
-      if ((isDownload || isGoBinaryDownload || isGoStage) && !origin.startsWith('https://')) return fail(res,403,'Agent runtime operations require HTTPS.','agent_https_required');
-      const needsEnrollment = url.pathname.endsWith('/enroll') || (isDownload && access.enterprise);
+      certificate=access.agentCertificate(req.headers,origin);
+      fingerprint=certificate?certificate.fingerprint256.replaceAll(':','').toLowerCase():'';
+      if (isDownload || isGoBinaryDownload || isGoStage) return fail(res,410,'Install independently verified releases locally.');
+      if (!origin.startsWith('https://')) return fail(res,403,'Agent runtime operations require HTTPS.','agent_https_required');
+      const needsEnrollment = url.pathname.endsWith('/enroll');
       const pattern=needsEnrollment ? /^Bearer enroll-[a-f0-9]{64}$/ : /^Bearer [a-f0-9]{64}$/;
       if (!pattern.test(req.headers.authorization ?? '')) return fail(res,401,'Invalid agent credentials.');
-    } else if (!bootstrapLink) {
-      if (home) {
-        session = home.session(req,origin);
-        if (!session) {
-          if (['GET','HEAD'].includes(req.method) && !url.pathname.startsWith('/api/')) {
-            return res.writeHead(303,{'Cache-Control':'no-store',Location:'/login?next='+encodeURIComponent(url.pathname+url.search)}).end();
-          }
-          if (linuxBootstrap && req.method==='GET') {
-            return fail(res,401,'Copy a fresh Linux installation command from the signed-in Patchplan console.',
-              'linux_bootstrap_ticket_required');
-          }
-          return fail(res,401,'Sign in to Patchplan.');
-        }
-        principal = session.principal;
-      } else {
-        principal = access.user(req.headers,origin);
-      }
+    } else {
+      principal = access.user(req.headers,origin);
       if (!['GET','HEAD'].includes(req.method)) {
         res.once('finish',()=>{
           try { access.record(principal,req.method,url.pathname,res.statusCode,auditSubject); }
@@ -218,29 +188,19 @@ const server = createServer({ headersTimeout:15_000, requestTimeout:45_000, maxH
       return res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8','Cache-Control':'no-store',
         'X-Content-Type-Options':'nosniff'}).end('export const timeZone = '+JSON.stringify(timeZone)+';');
     }
-    if (url.pathname==='/api/security' && req.method==='GET') return respond(res,{version,mode:access.mode,
-      enterprise:access.enterprise,role:principal.role,userKey:principal.id,agentOrigin:agentOrigin || (access.enterprise ? null : origin),
-      linuxBootstrapTicket:home?.bootstrapTicket(session)});
-    if (home && url.pathname==='/api/schedule/linux-bootstrap-ticket' && req.method==='POST') {
-      if (principal.role!=='admin' || req.headers.origin!==origin) return fail(res,403,'Request denied.');
-      const ticket = home.bootstrapTicket(session,true);
-      if (!ticket) return fail(res,403,'Linux bootstrap links require an HTTPS console.');
-      return respond(res,{ticket});
-    }
+    if (url.pathname==='/api/security' && req.method==='GET') return respond(res,{version,agentVersion,mode:access.mode,
+      enterprise:access.enterprise,role:principal.role,userKey:principal.id,agentOrigin:agentOrigin || null,
+      agentTrustProvider:releases.provider(),managedInstallation:true,dnsEnrollment:access.enterprise&&serverPolicy.dnsEnrollment,serverPolicyLocked:true});
     if ((linuxBootstrap || url.pathname==='/api/schedule/agent-bootstrap') && req.method==='GET') {
-      if (!bootstrapLink && principal.role!=='admin') return fail(res,403,'Administrator access is required.');
-      if(releases.strict())return fail(res,403,"Managed installation required.");
-      const channel = linuxBootstrap ? 'linux' : url.searchParams.get('channel');
-      const {filename,body} = agentBootstrap(channel,agentOrigin || (access.enterprise ? null : origin));
-      return res.writeHead(200,{'Content-Type':'application/octet-stream','Cache-Control':'no-store',
-        'Content-Disposition':'attachment; filename="'+filename+'"','X-Content-Type-Options':'nosniff'}).end(body);
+      if (principal.role!=='admin') return fail(res,403,'Administrator access is required.');
+      return fail(res,403,"Install from an independently verified agent package. Server bootstrap is disabled.");
     }
     if (url.pathname==='/api/security/audit' && req.method==='GET') return respond(res,{events:access.history()});
     if (url.pathname.startsWith('/api/demo/')) {
       return respond(res,await demoApi(url.pathname,req.method,url.searchParams),{demo:true});
     }
     const signingPath=url.pathname==='/api/schedule/signing';
-    if(signingPath && principal?.role!=='admin')return fail(res,403,'Administrator access required.');
+    if(signingPath && !['admin','signing'].includes(principal?.role))return fail(res,403,'Administrator access required.');
     const bodyLimit = signingPath ? 48*1024*1024 : url.pathname === '/api/runner/poll' ? 1024 * 1024 : isDownload || isGoBinaryDownload ? 1024 : isRunner ? 64 * 1024 : maxBodyBytes;
     let body;
     if ((req.method === 'POST' && (isSchedule || isReport)) || (req.method === 'PUT' && url.pathname === '/api/workspace')) {
@@ -272,52 +232,14 @@ const server = createServer({ headersTimeout:15_000, requestTimeout:45_000, maxH
       if(signingPath){
         if(!['POST','GET'].includes(req.method))return fail(res,405,'Method not allowed.');
         const action=req.method==='GET'?'status':payload.action;
-        if(!['status','export','import','verify','publish','revoke','download'].includes(action))return fail(res,400,'Unknown signing action.');
+        if(!['status','export','import','verify','publish','revoke','download','approve','pause','resume','request','preview','ensure','events','review','validate','reject','pair','invite','restore','promote'].includes(action))return fail(res,400,'Unknown signing action.');
         auditSubject='signing '+action;
+        if(action==='download')return fail(res,410,'Obtain agent packages from the independent release authority.');
         try{
-          const result=releases.api(action,{...payload,profile:payload.profile||url.searchParams.get('profile')},principal.id);
+          const result=releases.api(action,{...payload,profile:payload.profile||url.searchParams.get('profile')},principal.id,{role:principal.role,enterprise:access.enterprise,authorization:req.headers.authorization});
           auditSubject+=' '+String(result.id||payload.id||result.target||'').replace(/[^a-z0-9-]/gi,'').slice(0,64);
-          return respond(res,result);
+          return respond(res,action==='export'?signingExportMetadata(result):result);
         }catch(e){if(e instanceof SyntaxError||e instanceof TypeError)return fail(res,400,'Malformed signing envelope.');throw e}
-      }
-      if (isDownload) {
-
-        const credentials = req.headers.authorization;
-        const host = schedule.downloadHost(credentials,fingerprint,payload.channel);
-        if (!access.enterprise) {
-          const {peer,source,error} = downloadProxy(req.socket.remoteAddress,req.headers['x-forwarded-for'],req.headers['x-forwarded-proto']);
-          if (error) return denyHomeDownload(res,error,peer);
-          if (!await matchesHostAddress(host.name,source)) return denyHomeDownload(res,'host_source_mismatch',peer,source);
-          if (schedule.downloadHost(credentials,fingerprint,payload.channel).name!==host.name) {
-            return denyHomeDownload(res,'host_address_changed',peer,source);
-          }
-        }
-        if(releases.strict(host.id))return fail(res,403,'Managed installation required.');
-        const bundle = agentBundle(payload.channel,version);
-        access.record({id:'agent:'+host.id,role:'agent'},req.method,url.pathname,200,payload.channel);
-        return respond(res,bundle);
-      }
-      if (isGoBinaryDownload) {
-        const credentials=req.headers.authorization;
-        const host=schedule.runtimeHost(credentials,fingerprint,'linux');
-        if (!access.enterprise) {
-          const {peer,source,error}=downloadProxy(req.socket.remoteAddress,req.headers['x-forwarded-for'],req.headers['x-forwarded-proto']);
-          if (error) return denyHomeDownload(res,error,peer);
-          if (!await matchesHostAddress(host.name,source)) return denyHomeDownload(res,'host_source_mismatch',peer,source);
-          if (schedule.runtimeHost(credentials,fingerprint,'linux').name!==host.name) return denyHomeDownload(res,'host_address_changed',peer,source);
-        }
-        if(releases.strict(host.id)&&!releases.linux(payload.architecture,version,host.id))return fail(res,409,"No approved Linux package.");
-        const {body:binary,sha256}=goAgentBinary(payload.architecture);
-        access.record({id:'agent:'+host.id,role:'agent'},req.method,url.pathname,200,payload.architecture);
-        return res.writeHead(200,{'Cache-Control':'no-store','Content-Type':'application/octet-stream',
-          'Content-Disposition':'attachment; filename="patchplan-agent-linux-'+payload.architecture+'"',
-          'Content-Length':binary.length,'X-Content-Type-Options':'nosniff','X-Patchplan-SHA256':sha256,
-          'X-Patchplan-Version':version}).end(binary);
-      }
-      if (isGoStage) {
-        const result=schedule.api(url.pathname,req.method,payload,req.headers.authorization,url.searchParams,fingerprint,origin.startsWith('https://'));
-        access.record({id:'agent:go-stage',role:'agent'},req.method,url.pathname,200,payload.architecture);
-        return respond(res,result);
       }
       auditSubject=[payload.host,payload.channel,payload.id ?? payload.name,
         url.pathname==='/api/schedule/host-removal' && ['confirm-local-removal','force-removal'].includes(payload.action)?payload.action:null].filter(value=>typeof value==='string')
@@ -361,12 +283,12 @@ const server = createServer({ headersTimeout:15_000, requestTimeout:45_000, maxH
         if(params.has('overdue'))return respond(res,{rows:ops.overdue()});
         if(params.has('history'))return respond(res,{history:ops.history(params.get('host')||'',(params.get('q')||'').slice(0,160))});
         const s=ops.settings();
-        return respond(res,{timeZone,version,mode:access.mode,autoUpdate:process.env.PATCHPLAN_AGENT_AUTO_UPDATE==='true',
+        return respond(res,{timeZone,version,mode:access.mode,autoUpdate:false,serverLock:{...boundary,policyLocked:true,policySHA256:serverPolicy.sha256,contactThreshold:serverPolicy.contactThreshold,dnsEnrollment:access.enterprise&&serverPolicy.dnsEnrollment},
           integrations:admin?integrations.info():undefined,smtp:admin?reporting.configured:undefined,smtpInfo:admin?reporting.smtpInfo:undefined,health:ops.health(),restart:schedule.rebootRequiredHosts(),
           policy:admin?s:{days:s.days,securityDays:s.securityDays},status:admin?tasks.status():null});
       }
       const result = isReport ? await reporting.api(url.pathname,req.method,payload,url.searchParams) :
-        schedule.api(url.pathname,req.method,payload,req.headers.authorization,url.searchParams,fingerprint,origin.startsWith('https://'),principal);
+        schedule.api(url.pathname,req.method,payload,req.headers.authorization,url.searchParams,fingerprint,origin.startsWith('https://'),principal,certificate);
       if(url.pathname==='/api/schedule/package-inventory' && req.method==='GET')result.canExport=principal?.role==='admin';
       if (url.pathname==='/api/schedule/exceptions' && req.method==='GET') result.canManage=['operator','admin'].includes(principal?.role);
       if (url.pathname==='/api/schedule/vulnerabilities' && req.method==='GET') result.canScan = principal?.role==='operator' || principal?.role==='admin';
@@ -391,7 +313,6 @@ const server = createServer({ headersTimeout:15_000, requestTimeout:45_000, maxH
 const integrations=bridge(db,schedule.ops);
 server.listen(3000, '0.0.0.0', () => {
   console.log('Patchplan is listening on port 3000.');
-  if (home?.configurationError) console.warn('Home sign-in unavailable. '+home.configurationError);
   sendDueReports();
 });
 for (const signal of ['SIGINT', 'SIGTERM']) {

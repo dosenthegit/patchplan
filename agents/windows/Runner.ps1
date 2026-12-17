@@ -2,7 +2,7 @@ param([Parameter(Mandatory)][string]$Config, [switch]$InventoryOnly,
     [ValidateSet('claim','report','execute','boot','reboot')][string]$GoWorker, [switch]$UpgradeProbe, [switch]$InventoryJson)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
-$agentVersion = '2.0.158'
+$agentVersion = '3.0.0'
 $script:runnerLog = $null
 $script:runnerStage = 'startup'
 $script:inventoryHash = ''
@@ -42,15 +42,47 @@ function Write-RunnerFailure([System.Management.Automation.ErrorRecord]$Failure)
     } catch { <# Keep the original error visible to Task Scheduler. #> }
 }
 
-function New-Result([string]$State, [string]$Message, [string]$Installed='', [bool]$Reboot=$false, [string]$PackageOutput='') {
-    return @{state=$State; message=$Message; installed=$Installed; reboot=$Reboot; packageOutput=$PackageOutput}
+function New-Result([string]$State, [string]$Message, [string]$Installed='', [bool]$Reboot=$false, [string]$PackageOutput='', [string]$Code='') {
+    return @{state=$State; message=$Message; installed=$Installed; reboot=$Reboot; packageOutput=$PackageOutput; code=$Code}
 }
 
 function Invoke-JobApi([string]$Operation, [hashtable]$Payload) {
+    if ($Operation -eq 'report') {
+        # Persist local diagnostics before the report is redacted and the journal acknowledged.
+        $detail = @{state=$Payload.state; id=$Payload.id; message=[string]$Payload.message}
+        if ($Payload.ContainsKey('code')) { $detail.code = $Payload.code }
+        if ($Payload.ContainsKey('packageOutput')) { $detail.packageOutput = [string]$Payload.packageOutput }
+        foreach ($field in 'message','packageOutput') {
+            if ($detail.ContainsKey($field) -and $detail[$field].Length -gt 8192) { $detail[$field] = $detail[$field].Substring(0,8192) }
+        }
+        Save-LastResult $detail
+        Write-RunnerLog 'job-result' $detail
+        if ($Payload.state -eq 'failed' -and (-not $Payload.ContainsKey('code') -or -not $Payload.code)) { $Payload.code = 'LOCAL_OPERATION_FAILED' }
+        $Payload.packageOutput = ''
+        $Payload.message = 'Local result: ' + $Payload.state + ' (see protected host logs for details)' 
+    }
+    if ($Operation -eq 'poll' -and $Payload.ContainsKey('agentVersion')) {
+        $account = if ([Security.Principal.WindowsIdentity]::GetCurrent().IsSystem) { 'SYSTEM' } else { 'user' }
+        $Payload.agentProfile = if ($settings.PSObject.Properties['profile'] -and $settings.profile -cin 'managed','restricted') { $settings.profile } else { 'inventory' }
+        $Payload.guardProfile = 'inventory'
+        if ($Payload.agentProfile -ne 'inventory') {
+            $denial = Get-GuardDenial 'integrity' $null
+            if ($denial -eq '') { $Payload.guardProfile = $Payload.agentProfile } else { $Payload.guardStatus = $denial }
+        }
+        $Payload.permissions = @{
+            account=$account
+            patch=((Test-LocalAction $settings.channel) -and (Test-Guard 'patch'))
+            bulk=((Test-Guard 'bulk') -and (Test-LocalJob ([pscustomobject]@{action=$settings.channel;packages=@()})))
+            reboot=($settings.channel -eq 'windows-update' -and (Test-LocalAction 'reboot') -and (Test-Guard 'restart'))
+            remove=(Test-LocalAction 'removal')
+            update=(Test-LocalAction 'agent-update')
+            tuf=(Test-TufReady)
+        }
+    }
     $script:runnerStage = 'api-' + $Operation
     $certificate = if ($settings.PSObject.Properties['certPath']) { $settings.certPath } else { '' }
     $request = @{Server=$uri;Operation=$Operation;Payload=$Payload;Token=$settings.token
-        TlsPolicy=$tls;CertPath=$certificate;AllowHttp=($allowHttp -or $uri.IsLoopback)}
+        TlsPolicy=$tls;CertPath=$certificate}
     $result = Invoke-PatchplanRequest @request -UseDotNet:($GoWorker -in 'claim','report')
     Write-RunnerLog 'api-success'
     return $result
@@ -65,6 +97,39 @@ function Get-ReleasePolicy {
     $strict = $p.Mode -eq 'enforced' -or ($p.Mode -eq 'transition' -and [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge [long]$p.Deadline)
     return @{Mode=$p.Mode.ToLowerInvariant();Strict=$strict;Publishers=@($p.Publishers);Approved=@($p.Approved)}
 }
+# Independently deployed by machine administration, never by the agent.
+function Get-TufPaths {
+    return @{Policy=(Join-Path $env:ProgramData 'PatchplanTrust\policy.json');
+             Verifier=(Join-Path $env:ProgramFiles 'PatchplanTrust\patchplan-tuf.exe')}
+}
+function Test-TufReady {
+    $paths = Get-TufPaths
+    return [bool]((Test-Path -LiteralPath $paths.Policy -PathType Leaf) -and (Test-Path -LiteralPath $paths.Verifier -PathType Leaf))
+}
+function Assert-TufTrustPath([string]$Path) {
+    $trusted = @('S-1-5-18','S-1-5-32-544')
+    foreach ($item in @($Path,(Split-Path -Parent $Path))) {
+        if ((Get-Item -LiteralPath $item -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'TUF trust reparse point.' }
+        $acl = Get-Acl -LiteralPath $item
+        if ($trusted -notcontains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) { throw 'TUF trust owner must be SYSTEM or Administrators.' }
+        foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
+            if ($rule.AccessControlType -eq 'Allow' -and -not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
+                ($rule.FileSystemRights.value__ -band 0x500d0156) -and $trusted -notcontains $rule.IdentityReference.Value) { throw 'TUF trust path is writable by an untrusted principal.' }
+        }
+    }
+}
+function Assert-TufArtifact([string]$Path,[string]$Name,[string]$Version) {
+    $paths = Get-TufPaths
+    if (-not (Test-Path -LiteralPath $paths.Policy -ErrorAction Stop)) { return }
+    if (-not (Test-TufReady)) { throw 'TUF trust verifier missing.' }
+    Assert-TufTrustPath $paths.Policy
+    Assert-TufTrustPath $paths.Verifier
+    $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    $result = Invoke-HiddenProcess $paths.Verifier @('verify',$paths.Policy,$Version,($Name+'='+$hash)) 105000
+    if ($result.code -ne 0) { Write-RunnerLog 'tuf-rejected' @{version=$Version;artifact=$Name}; throw 'TUF rejected agent artifact.' }
+    Write-RunnerLog 'tuf-verified' @{version=$Version;artifact=$Name}
+}
+
 function Assert-ReleaseFile([string]$Path, [switch]$Runner) {
     $policy = Get-ReleasePolicy
     if ($policy.Mode -eq 'disabled') { return }
@@ -83,113 +148,113 @@ function Assert-ReleaseFile([string]$Path, [switch]$Runner) {
     }
 }
 
-function Update-AgentRuntime([switch]$JournalRecovery) {
-    $localPolicy = Get-ReleasePolicy
-    if ($uri.Scheme -ne 'https' -or (Get-ExecutionPolicy) -notin 'RemoteSigned','Unrestricted','Bypass','AllSigned') { return $false }
-    if ($PSCommandPath -ne (Join-Path $directory 'Runner.ps1') -or
-        (Get-Item -LiteralPath $directory).Attributes -band [IO.FileAttributes]::ReparsePoint -or
-        ($localPolicy.Mode -eq 'disabled' -and ((Get-ExecutionPolicy) -eq 'AllSigned' -or (Get-AuthenticodeSignature -LiteralPath $PSCommandPath).Status -ne 'NotSigned'))) { return $false }
-    $reply = Invoke-JobApi 'poll' @{agentVersion=$agentVersion;checkAgentUpdate=$true;journalRecovery=[bool]$JournalRecovery}
-    if (-not $reply.update) { return $false }
-    $release = $reply.update
-    if ($release.channel -ne $settings.channel -or [string]$release.version -notmatch '^\d{1,6}\.\d{1,6}\.\d{1,6}$' -or
-        [version]$release.version -le [version]$agentVersion) { throw 'Invalid agent runtime release.' }
-    $bytes = [Convert]::FromBase64String($release.files.'Runner.ps1')
-    $source = [Text.Encoding]::UTF8.GetString($bytes).TrimStart([char]0xfeff)
-    $tokens = $null
-    $errors = $null
-    $null = [System.Management.Automation.Language.Parser]::ParseInput($source,[ref]$tokens,[ref]$errors)
-    if ($errors.Count) { throw 'Agent runtime has invalid PowerShell syntax.' }
-    $stage = Join-Path $directory ('Runner-candidate-' + [Guid]::NewGuid().ToString('N') + '.ps1')
-    $previous = $PSCommandPath + '.rollback'
-    try {
-        [IO.File]::WriteAllBytes($stage,$bytes)
-        Assert-ReleaseFile $stage -Runner
-        if ($localPolicy.Strict) { Assert-ReleaseFile $PSCommandPath -Runner }
-        $probe = Invoke-RunnerProbe $stage
-        if ($probe -ne ('ready:' + $release.version)) {
-            throw 'The downloaded agent failed its readiness check. The installed agent is still active.'
-        }
-        if ([IO.File]::Exists($previous)) { [IO.File]::Delete($previous) }
-        [IO.File]::Replace($stage,$PSCommandPath,$previous)
-    } finally {
-        if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
+# Only an administrator/user in the installed local execution context can set
+# these flags in runner.json. The server cannot modify these values.
+function Test-LocalAction([string]$Action) {
+    if ($uri.Scheme -ne 'https' -or -not $settings.PSObject.Properties['profile'] -or $settings.profile -cnotin 'managed','restricted') { return $false }
+    $field = switch ($Action) {
+        'windows-update' { 'allowPatch' }
+        'winget' { 'allowPatch' }
+        'reboot' { 'allowReboot' }
+        default { return $false }
     }
-    Write-RunnerLog 'runtime-updated' @{version=$release.version}
+    if ($settings.PSObject.Properties[$field]) {
+        return ($settings.$field -is [bool] -and $settings.$field)
+    }
+    return $false
+}
+function Test-LocalJob($Offer) {
+    if (-not (Test-JobPackages $Offer) -or -not (Test-LocalAction $Offer.action)) { return $false }
+    if ($Offer.action -eq 'reboot' -or $Offer.packages.Count -gt 0) { return $true }
+    if (-not $settings.PSObject.Properties['allowPatchAll']) { return $false }
+    return ($settings.allowPatchAll -is [bool] -and $settings.allowPatchAll)
+}
+function Test-JobPackages($Offer) {
+    if ($Offer.action -isnot [string]) { return $false }
+    if ($Offer.action -eq 'reboot') {
+        if ($settings.channel -ne 'windows-update') { return $false }
+        return ((-not $Offer.PSObject.Properties['packages'] -or ($Offer.packages -is [array] -and $Offer.packages.Count -eq 0)) -and (-not $Offer.PSObject.Properties['excluded'] -or $null -eq $Offer.excluded -or @($Offer.excluded).Count -eq 0))
+    }
+    if ($Offer.action -ne $settings.channel -or -not $Offer.PSObject.Properties['packages'] -or $Offer.packages -isnot [array]) { return $false }
+    $pattern = if ($settings.channel -eq 'windows-update') { '^KB[0-9]{4,10}\z' } else { '^[A-Za-z0-9][A-Za-z0-9._-]{0,149}\z' }
+    $excluded = @()
+    if ($Offer.PSObject.Properties['excluded'] -and $null -ne $Offer.excluded) {
+        if ($Offer.excluded -isnot [array]) { return $false }
+        $excluded = $Offer.excluded
+    }
+    if ($Offer.packages.Count -gt 50 -or @($excluded).Count -gt 2500) { return $false }
+    foreach ($value in @($Offer.packages)+@($excluded)) {
+        if ($value -isnot [string] -or $value -notmatch $pattern) { return $false }
+    }
     return $true
 }
+function Get-ReportedTrustMode {
+    $local = Get-ReleasePolicy
+    if ($local.Mode -eq 'disabled' -and (Test-TufReady)) { return 'tuf' }
+    return $local.Mode
+}
 
-function Remove-LocalAgent([string]$RequestId) {
-    $ok = $false
-    $detail = ''
-    $phase = 'validate installation'
+function Get-GuardDenial([string]$Mode,$Offer) {
+    if ($settings.channel -cnotin 'windows-update','winget') { return 'LOCAL_POLICY_DENIED' }
     try {
-        $systemWinGet = $settings.PSObject.Properties['wingetSystem'] -and $settings.wingetSystem
-        if ($settings.channel -eq 'windows-update') {
-            $taskName = 'Patchplan Agent - Windows Update'
-            $expected = Join-Path $env:ProgramFiles 'PatchplanAgent - Windows Update'
-        } elseif ($systemWinGet) {
-            $taskName = 'Patchplan Agent - WinGet System'
-            $expected = Join-Path $env:ProgramFiles 'PatchplanAgent - WinGet System'
-        } else {
-            $taskName = 'Patchplan Agent - WinGet - ' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-            $expected = Join-Path $env:LOCALAPPDATA 'PatchplanAgent'
+        $base = 'C:\Program Files\Patchplan Guard'
+        $path = Join-Path $base 'patchplan-guard.exe'
+        if (-not [IO.File]::Exists($path)) { return 'GUARD_NOT_INSTALLED' }
+        if (-not [Security.Principal.WindowsIdentity]::GetCurrent().IsSystem) { return 'LOCAL_POLICY_DENIED' }
+        if (-not $settings.PSObject.Properties['profile'] -or $settings.profile -isnot [string] -or $settings.profile -cnotin 'managed','restricted') { return 'LOCAL_POLICY_DENIED' }
+        # Never execute a Guard or trust a policy writable by an ordinary user.
+        foreach ($item in @($path,(Join-Path $base ($settings.channel+'.json')),(Join-Path $base ($settings.channel+'.manifest.json')),(Join-Path $base $settings.channel))) {
+            Assert-TufTrustPath $item
         }
-        if ($directory -ne $expected -or $Config -ne (Join-Path $expected 'runner.json') -or
-            ($PSCommandPath -ne (Join-Path $expected 'Runner.ps1'))) {
-            throw 'Unexpected installation path.'
+        & $path $settings.channel $settings.profile | Out-Null
+        $status = $LASTEXITCODE
+        if ($status -eq 0) {
+            if ($Mode -eq 'admit') {
+                $body = $Offer | Select-Object id,action,deadline,packages,excluded,@{Name="profile";Expression={$settings.profile}}
+                ($body | ConvertTo-Json -Compress -Depth 5) | & $path $settings.channel admit | Out-Null
+            } else { & $path $settings.channel $Mode | Out-Null }
+            $status = $LASTEXITCODE
         }
-        if ((Get-Item -LiteralPath $expected).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw 'The agent directory cannot be a reparse point.'
+        switch ($status) {
+            0 { return '' }
+            10 { return 'GUARD_POLICY_INVALID' }
+            11 { return 'INTEGRITY_CHECK_FAILED' }
+            12 { return 'OUTSIDE_MAINTENANCE_WINDOW' }
+            13 { return 'START_WINDOW_EXPIRED' }
+            14 { return 'PATCH_NOT_ALLOWED' }
+            15 { return 'BULK_PATCH_NOT_ALLOWED' }
+            16 { return 'REBOOT_NOT_ALLOWED' }
+            17 { return 'APPROVAL_REQUIRED' }
+            18 { return 'GUARD_REPLAY_OR_RATE_LIMIT' }
+            19 { return 'GUARD_PROFILE_MISMATCH' }
+            default { return 'GUARD_DENIED' }
         }
-        $phase = 'release the working directory'
-        # Task Scheduler starts the runner in its own install directory.
-        Set-Location -LiteralPath $env:SystemRoot
-        [Environment]::CurrentDirectory = $env:SystemRoot
+    } catch { return 'GUARD_POLICY_INVALID' }
+}
+function Test-Guard([string]$Mode,$Offer) { return ((Get-GuardDenial $Mode $Offer) -eq '') }
+function Get-MaintenanceDenial($Offer) {
+    if (-not (Test-JobPackages $Offer)) { return 'LOCAL_POLICY_DENIED' }
+    if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge [long]$Offer.deadline) { return 'START_WINDOW_EXPIRED' }
+    if ($uri.Scheme -ne 'https' -or -not $settings.PSObject.Properties['profile'] -or $settings.profile -cnotin 'managed','restricted') { return 'LOCAL_POLICY_DENIED' }
+    if (-not (Test-LocalAction $Offer.action)) {
+        if ($Offer.action -eq 'reboot') { return 'REBOOT_NOT_ALLOWED' }
+        return 'PATCH_NOT_ALLOWED'
+    }
+    if (-not (Test-LocalJob $Offer)) { return 'BULK_PATCH_NOT_ALLOWED' }
+    return (Get-GuardDenial 'admit' $Offer)
+}
 
-        $phase = 'unregister the scheduled task'
-        $installedTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-        if ($installedTask) {
-            if (-not ($installedTask.Actions.Arguments -join ' ').Contains((Join-Path $expected 'Runner.ps1'))) {
-                throw 'The scheduled task does not use this Patchplan agent.'
-            }
-            & (Join-Path $env:SystemRoot 'System32\schtasks.exe') /Delete /TN ('\' + $taskName) /F
-            if ($LASTEXITCODE -ne 0) { throw 'Could not remove the agent scheduled task.' }
-        }
-        $phase = 'remove agent files'
-        $lock.Dispose()
-        $names = 'Launch-Agent.js','Launch-Agent.js.new','Runner.ps1','Inventory.ps1','Transport.ps1','Transport.ps1.new','runner.log','runner.log.1','runner.lock','pending.json','pending.json.tmp',
-            'Runner.ps1.new','Runner.ps1.previous','Runner.ps1.rollback','Inventory.ps1.new','runner.json.new','patchplan-windows-inventory.exe','patchplan-windows-inventory.exe.new','patchplan-windows-inventory.exe.new.exe','pending-go.json','go-job.lock'
-        foreach ($name in $names) {
-            $path = Join-Path $expected $name
-            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
-        }
-        Get-ChildItem -LiteralPath $expected -File | Where-Object {
-            $_.Name -match '^(Runner-candidate-[a-f0-9]{32}\.ps1|Runner-probe-[a-f0-9]{32}\.exe(\.new)?|Runner\.ps1\.[a-f0-9]{32}\.failed|patchplan-windows-inventory\.exe\.[a-f0-9]{32}\.bak|pending\.json\.[a-f0-9]{32}\.bak|rejected-[a-f0-9-]{36}\.json)$'
-        } | Remove-Item -Force
-        # Keep the credential on disk until the other owned files have been removed.
-        Remove-Item -LiteralPath $Config -Force
-        $phase = 'remove the empty installation directory'
-        if (-not (Get-ChildItem -LiteralPath $expected -Force | Select-Object -First 1)) {
-            [IO.Directory]::Delete($expected)
-        }
-        $ok = $true
-    } catch {
-        $script:runnerStage = 'agent-removal'
-        Write-RunnerLog 'removal-error' @{phase=$phase;type=$_.Exception.GetType().Name;code=$_.Exception.HResult}
-        $detail = 'Local uninstall could not '+$phase+' ('+$_.Exception.GetType().Name+').'
-    }
-    # Keep an error log if cleanup failed. On success do not recreate the deleted log.
-    if ($ok) { $script:runnerLog = $null }
-    for ($attempt=0; $attempt -lt 3; $attempt++) {
-        try {
-            $null = Invoke-JobApi 'poll' @{removalResult=@{id=$RequestId;ok=$ok;detail=$detail}}
-            return
-        } catch {
-            if ($attempt -eq 2) { throw }
-            Start-Sleep -Seconds 2
-        }
-    }
+function Save-LastResult([hashtable]$Detail) {
+    $path = Join-Path $directory 'last-result.json'
+    if ([IO.File]::Exists($path) -and ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected result path.' }
+    $tmp = Join-Path $directory ([guid]::NewGuid().ToString('N')+'.result.tmp')
+    $Detail.time = [DateTimeOffset]::UtcNow.ToString('o')
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($Detail | ConvertTo-Json -Depth 8 -Compress))
+    try {
+        $stream = [IO.File]::Open($tmp,'CreateNew','Write','None')
+        try { $stream.Write($bytes,0,$bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+        if ([IO.File]::Exists($path)) { [IO.File]::Replace($tmp,$path,$null) } else { [IO.File]::Move($tmp,$path) }
+    } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
 }
 
 function Save-Journal([hashtable]$Entry) {
@@ -230,7 +295,7 @@ function Publish-Result([hashtable]$Entry) {
 }
 
 function Invoke-WindowsUpdates([string[]]$Packages, [string[]]$Excluded = @()) {
-    if (@($Packages | Where-Object { $_ -notmatch '^KB\d{4,10}$' }).Count -gt 0) {
+    if (@($Packages).Count -gt 50 -or @($Excluded).Count -gt 2500 -or @(@($Packages)+@($Excluded) | Where-Object { $null -ne $_ -and $_ -notmatch '^KB[0-9]{4,10}\z' }).Count -gt 0) {
         return New-Result 'failed' 'Invalid KB number.'
     }
     $session = New-Object -ComObject Microsoft.Update.Session
@@ -338,65 +403,13 @@ function Invoke-HiddenProcess([string]$Path, [string[]]$Arguments, [int]$Timeout
 }
 
 function Get-GoExecutable {
-    $name = if ($UpgradeProbe) { 'Runner-probe-' + [Guid]::NewGuid().ToString('N') + '.exe' }
-        else { 'patchplan-windows-inventory.exe' }
-    $binary = Join-Path $directory $name
-    $stage = $binary + '.new.exe'
-    foreach ($path in @($directory,$binary,$stage)) {
-        if ((Test-Path -LiteralPath $path) -and
-            ((Get-Item -LiteralPath $path).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw 'Windows agent files cannot be reparse points.'
-        }
+    $binary = Join-Path $directory 'patchplan-windows-inventory.exe'
+    foreach ($path in @($directory,$binary)) {
+        if ((Get-Item -LiteralPath $path -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected reparse point.' }
     }
-    try {
-        $script:goRuntimeStep = 'check-installed-binary'
-        if (-not (Test-Path -LiteralPath $binary) -or
-                (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash -ne $script:inventoryHash) {
-            $script:goRuntimeStep = 'download-runtime'
-            if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
-            $artifact = Invoke-JobApi 'poll' @{windowsRuntimeArtifact=$script:inventoryHash}
-            if ($artifact.sha256 -cne $script:inventoryHash) { throw 'Windows runtime manifest mismatch.' }
-            $script:goRuntimeStep = 'decompress-runtime'
-            $compressed = [IO.MemoryStream]::new([Convert]::FromBase64String($artifact.gzip))
-            try {
-                $gzip = [IO.Compression.GZipStream]::new($compressed,[IO.Compression.CompressionMode]::Decompress)
-                try {
-                    $file = [IO.File]::Open($stage,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write)
-                    try { $gzip.CopyTo($file) } finally { $file.Dispose() }
-                } finally { $gzip.Dispose() }
-            } finally { $compressed.Dispose() }
-            if ((Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash -ne $script:inventoryHash) {
-                throw 'Invalid Windows inventory executable.'
-            }
-            Assert-ReleaseFile $stage
-            $script:goRuntimeStep = 'install-runtime'
-            if ([IO.File]::Exists($binary)) {
-                $backup = $binary + '.' + [Guid]::NewGuid().ToString('N') + '.bak'
-                try { [IO.File]::Replace($stage,$binary,$backup) }
-                catch {
-                    if (-not [IO.File]::Exists($binary) -and [IO.File]::Exists($backup)) {
-                        [IO.File]::Move($backup,$binary)
-                    }
-                    throw
-                } finally {
-                    if ([IO.File]::Exists($backup) -and [IO.File]::Exists($binary)) { [IO.File]::Delete($backup) }
-                }
-            }
-            else { [IO.File]::Move($stage,$binary) }
-        }
-        Assert-ReleaseFile $binary
-        $script:goRuntimeStep = 'return-runtime-path'
-        return $binary
-    } finally {
-        if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
-    }
-}
-
-function Invoke-RunnerProbe([string]$Path) {
-    $hostPath = (Get-Process -Id $PID).Path
-    $probe = Invoke-HiddenProcess $hostPath @('-NoLogo','-NoProfile','-NonInteractive','-File',$Path,'-Config',$Config,'-UpgradeProbe') 240000
-    if ($probe.code -ne 0) { throw 'The Windows agent readiness check failed.' }
-    $probe.out.Trim()
+    if (-not $script:inventoryHash -or (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash -ne $script:inventoryHash) { throw 'Install the verified local helper.' }
+    Assert-ReleaseFile $binary
+    return $binary
 }
 
 function Test-GoRuntime {
@@ -412,50 +425,18 @@ function Test-GoRuntime {
         }
         return $true
     } finally {
-        if ($UpgradeProbe -and [IO.File]::Exists($binary)) { [IO.File]::Delete($binary) }
+        # The local executable is immutable.
     }
 }
 
 function Initialize-GoRuntime([string]$RunnerPath) {
-    $rollback = $RunnerPath + '.rollback'
-    $script:goRuntimeStep = 'runtime-initialization'
-    try {
-        $script:goReady = Test-GoRuntime
-    } catch {
-        $failure = $_.Exception.GetBaseException()
-        $reason = [string]$failure.Message
-        if ($reason.Length -gt 300) { $reason = $reason.Substring(0,300) }
-        Write-RunnerLog 'go-runtime-failed' @{version=$agentVersion;step=$script:goRuntimeStep;type=$failure.GetType().FullName;code=$failure.HResult;reason=$reason}
-        if ([IO.File]::Exists($rollback)) {
-            try {
-                if ((Get-ReleasePolicy).Mode -ne 'disabled') {
-                        $testPath = Join-Path $directory ('Runner-recovery-' + [Guid]::NewGuid().ToString('N') + '.ps1')
-                        try {
-                            [IO.File]::Copy($rollback,$testPath)
-                            Assert-ReleaseFile $testPath -Runner
-                            if ((Get-FileHash -LiteralPath $testPath).Hash -ne (Get-FileHash -LiteralPath $rollback).Hash) { throw 'Rollback changed.' }
-                        } finally { if ([IO.File]::Exists($testPath)) { [IO.File]::Delete($testPath) } }
-                }
-                if ([IO.File]::Exists($RunnerPath)) {
-                    $failedRunner = $RunnerPath + '.' + [Guid]::NewGuid().ToString('N') + '.failed'
-                    [IO.File]::Replace($rollback,$RunnerPath,$failedRunner)
-                    try { [IO.File]::Delete($failedRunner) } catch { }
-                }
-                else { [IO.File]::Move($rollback,$RunnerPath) }
-                Write-RunnerLog 'runtime-rolled-back' @{failedVersion=$agentVersion}
-                return $false
-            } catch {
-                $rollbackFailure = $_.Exception.GetBaseException()
-                $rollbackReason = [string]$rollbackFailure.Message
-                if ($rollbackReason.Length -gt 300) { $rollbackReason = $rollbackReason.Substring(0,300) }
-                Write-RunnerLog 'runtime-rollback-deferred' @{type=$rollbackFailure.GetType().FullName;code=$rollbackFailure.HResult;reason=$rollbackReason}
-            }
-        }
-        # A running PowerShell script may prevent Windows from replacing its own
-        # file. Keep the backup and continue through the built-in PowerShell path.
+    try { $script:goReady = Test-GoRuntime }
+    catch {
+        Write-RunnerLog 'go-runtime-failed' @{version=$agentVersion}
         $script:goReady = $false
+        return $false
     }
-    return $true
+    return $script:goReady
 }
 
 function Invoke-CentralWindowsScan {
@@ -517,18 +498,17 @@ function Invoke-GoWorker([string]$Operation) {
             Invoke-JobApi 'report' $payload
         }
         'boot' { Get-BootTime }
-        'reboot' {
-            if ($settings.channel -ne 'windows-update') { throw 'This channel cannot request a restart.' }
-            & (Join-Path $env:SystemRoot 'System32\shutdown.exe') /r /t 0 | Out-Null
-            $LASTEXITCODE -eq 0
-        }
+        'reboot' { throw 'Restart requires the complete local job context.' }
         'execute' {
-            if ($request.action -ne $settings.channel) { throw 'Job action does not match the agent channel.' }
+            if ($request.action -ne $settings.channel -or -not (Test-JobPackages $request)) { throw 'Invalid job action or package list.' }
+            $denial = Get-MaintenanceDenial $request
+            if ($denial) { return New-Result 'action' ('Local maintenance denied: '+$denial) -Code $denial }
             if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge [long]$request.deadline) {
-                return New-Result 'action' 'The start window expired before the job could start.'
+                return New-Result 'action' 'The start window expired before the job could start.' -Code 'START_WINDOW_EXPIRED'
             }
-            $packages = [string[]]@($request.packages | Where-Object { $_ })
-            $excluded = [string[]]@($request.excluded | Where-Object { $_ })
+            $packages = [string[]]@($request.packages)
+            $excluded = @()
+            if ($request.PSObject.Properties['excluded'] -and $null -ne $request.excluded) { $excluded = [string[]]@($request.excluded) }
             if ($settings.channel -eq 'windows-update') {
                 Invoke-WindowsUpdates -Packages $packages -Excluded $excluded
             } elseif ($settings.PSObject.Properties['wingetSystem'] -and $settings.wingetSystem) {
@@ -541,6 +521,16 @@ function Invoke-GoWorker([string]$Operation) {
 }
 
 function Invoke-WinGet([string[]]$Arguments, [switch]$FullOutput) {
+    $joined = $Arguments -join ' '
+    $valid = $joined -in 'source list --disable-interactivity','upgrade --disable-interactivity','upgrade --silent --disable-interactivity --all'
+    if ($Arguments.Count -eq 6 -and ($Arguments[0..3] -join ' ') -eq 'upgrade --silent --disable-interactivity --id' -and $Arguments[3] -eq '--id' -and $Arguments[5] -eq '--exact') {
+        $valid = $Arguments[4] -match '^[A-Za-z0-9][A-Za-z0-9._-]{0,149}\z'
+    }
+    if ($Arguments.Count -eq 5 -and $Arguments[0] -eq 'export' -and $Arguments[1] -eq '--output' -and $Arguments[3] -eq '--include-versions' -and $Arguments[4] -eq '--disable-interactivity') {
+        $valid = (Split-Path -Parent $Arguments[2]) -eq $directory -and (Split-Path -Leaf $Arguments[2]) -match '^winget-[a-f0-9]{32}\.json$'
+    }
+    if (-not $valid) { throw 'WinGet command rejected by local allowlist.' }
+
     $timeout = if ($FullOutput -or $Arguments[0] -eq 'export') { 35000 } else { -1 }
     $result = Invoke-HiddenProcess $winget.Source $Arguments $timeout
     $log = ($result.out + "`n" + $result.err).Trim()
@@ -570,12 +560,13 @@ function Update-WinGetPackages([string[]]$Packages, [string[]]$Excluded = @()) {
     if ([Security.Principal.WindowsIdentity]::GetCurrent().IsSystem) {
         return New-Result 'failed' 'Run WinGet CLI in a user session.'
     }
-    if (@($Packages | Where-Object { $_ -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,149}$' }).Count -gt 0) {
+    if (@($Packages).Count -gt 50 -or @($Excluded).Count -gt 2500 -or @(@($Packages)+@($Excluded) | Where-Object { $null -ne $_ -and $_ -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,149}\z' }).Count -gt 0) {
         return New-Result 'failed' 'Invalid WinGet package ID.'
     }
     $winget = Get-Command winget.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $winget) { return New-Result 'failed' 'WinGet is unavailable to the user. Install App Installer and try winget --version.' }
     $before = Get-WinGetInventory
+    foreach ($id in $Packages) { if (-not $before.ContainsKey($id)) { return New-Result 'action' 'Selected application is not present in the local WinGet inventory.' } }
     $requests = if (@($Packages).Count -gt 0) { $Packages } elseif (@($Excluded | Where-Object { $_ }).Count) { @($before.Keys | Where-Object { $_ -notin $Excluded }) } else { '*' }
     $notes = [Collections.Generic.List[string]]::new()
     $packageOutput = ''
@@ -632,7 +623,7 @@ function Update-SystemWinGetPackages([string[]]$Packages, [string[]]$Excluded = 
         -not $settings.PSObject.Properties['acceptWinget'] -or $settings.acceptWinget -ne $true) {
         return New-Result 'failed' 'SYSTEM and locally accepted WinGet agreements are required.'
     }
-    if (@($Packages | Where-Object { $_ -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,149}$' }).Count -gt 0) {
+    if (@($Packages).Count -gt 50 -or @($Excluded).Count -gt 2500 -or @(@($Packages)+@($Excluded) | Where-Object { $null -ne $_ -and $_ -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,149}\z' }).Count -gt 0) {
         return New-Result 'failed' 'Invalid WinGet package ID.'
     }
     Import-PatchplanWinGetModule
@@ -673,10 +664,8 @@ try {
     $tls = if ($settings.PSObject.Properties['tlsPolicy']) { [string]$settings.tlsPolicy } else { 'SystemDefault' }
     if ($tls -notin 'Tls12','Tls13','SystemDefault') { throw 'Invalid agent TLS policy.' }
     $uri = [Uri]$settings.url
-    $allowHttp = $settings.PSObject.Properties['allowHttp'] -and
-        ($settings.allowHttp -is [bool]) -and $settings.allowHttp
-    if ((($uri.Scheme -ne 'https') -and -not ($uri.Scheme -eq 'http' -and ($uri.IsLoopback -or $allowHttp))) -or
-        $uri.AbsolutePath -ne '/' -or $uri.Query -or $uri.Fragment -or $uri.UserInfo) { throw 'Enter an HTTPS origin without a path. LAN HTTP requires explicit test mode.' }
+    if ($uri.Scheme -ne 'https' -or
+        $uri.AbsolutePath -ne '/' -or $uri.Query -or $uri.Fragment -or $uri.UserInfo) { throw 'Enter an HTTPS origin without a path.' }
     if ($settings.token -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid agent token.' }
     if ($settings.channel -notin 'windows-update','winget') { throw 'Invalid agent channel.' }
     . (Join-Path $PSScriptRoot 'Transport.ps1')
@@ -761,7 +750,7 @@ try {
         try { Invoke-GoJob $null }
         catch {
             Write-RunnerFailure $_
-            if (Update-AgentRuntime -JournalRecovery) { return }
+
             throw
         }
         return
@@ -777,6 +766,7 @@ try {
             $entry.result = New-Result 'unknown' 'The run was interrupted. Check update status manually before releasing the host.'
         } else {
             $entry.result = New-Result $raw.result.state $raw.result.message $raw.result.installed $raw.result.reboot
+            if ($raw.result.PSObject.Properties['code']) { $entry.result.code = $raw.result.code }
             if ($raw.result.PSObject.Properties['packageOutput']) {
                 $entry.result.packageOutput = $raw.result.packageOutput
             }
@@ -792,11 +782,10 @@ try {
     } else {
         if (-not (Initialize-GoRuntime $PSCommandPath)) { return }
         $windowsEvidence = $settings.channel -eq 'windows-update' -and $script:goReady
-        $reply = Invoke-JobApi 'poll' @{agentVersion=$agentVersion;signingMode=(Get-ReleasePolicy).Mode;trivyEvidence=$windowsEvidence;inventoryAttemptProtocol=$true;packageExceptions=$true;wantInstalledPackages=$true;reserveJob=$true;supportsRemoval=$true}
-        $rollback = $PSCommandPath + '.rollback'
-        if ($script:goReady -and [IO.File]::Exists($rollback)) { [IO.File]::Delete($rollback) }
-        if ($reply.PSObject.Properties['agentUpdateAvailable'] -and $reply.agentUpdateAvailable) {
-            try { if (Update-AgentRuntime) { return } } catch { Write-RunnerFailure $_ }
+        $nativeCheck = $windowsEvidence -and [Security.Principal.WindowsIdentity]::GetCurrent().IsSystem -and (Test-Path -LiteralPath 'C:\Program Files\PatchplanTrust\native.json')
+        $reply = Invoke-JobApi 'poll' @{localReleaseCheck=$nativeCheck;agentVersion=$agentVersion;signingMode=(Get-ReportedTrustMode);tufReady=(Test-TufReady);trivyEvidence=$windowsEvidence;inventoryAttemptProtocol=$true;packageExceptions=$true;wantInstalledPackages=$true;reserveJob=$true;supportsRemoval=$false}
+        if ($nativeCheck -and $reply.PSObject.Properties['checkLocalRelease'] -and $reply.checkLocalRelease -is [bool] -and $reply.checkLocalRelease -and $null -eq $reply.job) {
+            try { [IO.File]::Open((Join-Path $directory 'release-check.request'),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write).Dispose() } catch [IO.IOException] {}
         }
         if ($null -eq $reply.job -and -not $reply.PSObject.Properties['removal'] -and $reply.PSObject.Properties['inventoryDue'] -and $reply.inventoryDue) {
             $attempt = if ($reply.PSObject.Properties['inventoryAttempt']) { $reply.inventoryAttempt } else { $null }
@@ -820,7 +809,7 @@ try {
                 if ($scanFailure.Length -gt 900) { $scanFailure = $scanFailure.Substring(0,900) }
                 Write-RunnerLog 'inventory-failed' @{message=$scanFailure}
             }
-            $inventoryPayload = @{packageExceptions=$true;wantInstalledPackages=$true;reserveJob=$true;supportsRemoval=$true;trivyEvidence=$windowsEvidence}
+            $inventoryPayload = @{packageExceptions=$true;wantInstalledPackages=$true;reserveJob=$true;supportsRemoval=$false;trivyEvidence=$windowsEvidence}
             if ($attempt) { $inventoryPayload.inventoryAttempt = $attempt }
             if ($scanFailure) { $inventoryPayload.inventoryFailure = $scanFailure }
             else { $inventoryPayload.inventory = $snapshot }
@@ -831,7 +820,7 @@ try {
         }
         if ($reply.PSObject.Properties['removal'] -and $reply.removal) {
             if ([string]$reply.removal.id -cnotmatch '^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$') { throw 'Invalid host removal identifier.' }
-            Remove-LocalAgent $reply.removal.id
+            throw 'Remote removal disabled.'
             return
         }
         if ($windowsEvidence -and $reply.PSObject.Properties['trivyDue'] -and $reply.trivyDue) {
@@ -841,13 +830,15 @@ try {
         $job = $reply.job
         if ($null -eq $job) { return }
     }
-    if (-not $raw -and $script:goReady -and
+    if (($job.deadline -isnot [long] -and $job.deadline -isnot [int]) -or $job.deadline -le 0) { throw 'Invalid job deadline.' }
+    if (-not (Test-JobPackages $job)) { throw 'Invalid job action or package list.' }
+    if (-not $raw -and $job.action -ne 'reboot' -and $script:goReady -and
             $job.PSObject.Properties['reservation']) {
         Invoke-GoJob $job
         return
     }
     if ([string]$job.id -cnotmatch '^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$') { throw 'Invalid job identifier.' }
-    if ($job.PSObject.Properties['reservation']) {
+    if ($job.PSObject.Properties['reservation'] -and [string]$job.reservation -cmatch '^[a-f0-9]{32}$') {
         if (-not $raw) { Save-Journal @{id=$job.id;phase='claiming';job=$job} }
         $reply = Invoke-JobApi 'poll' @{claim=@{id=$job.id;reservation=$job.reservation}}
         if (-not $reply.PSObject.Properties['accepted'] -or $reply.accepted -isnot [bool]) {
@@ -857,12 +848,15 @@ try {
             Remove-Item -LiteralPath $journal
             return
         }
-    } elseif ($raw) { throw 'The job journal does not contain its reservation.' }
+    } else { throw 'The job offer does not contain a valid reservation.' }
     $entry = @{id=$job.id;phase='executing'}
     Save-Journal $entry
     try {
-        if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge [long]$job.deadline) {
-            $entry.result = New-Result 'action' 'The start window expired before the job could start.'
+        $denial = Get-MaintenanceDenial $job
+        if ($denial) {
+            $entry.result = New-Result 'action' ('Local maintenance denied: '+$denial) -Code $denial
+        } elseif ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge [long]$job.deadline) {
+            $entry.result = New-Result 'action' 'The start window expired before the job could start.' -Code 'START_WINDOW_EXPIRED'
         } elseif ($job.action -eq 'reboot' -and $settings.channel -eq 'windows-update') {
             $entry.phase = 'reboot'
             $entry.boot = Get-BootTime
@@ -873,7 +867,7 @@ try {
             & "$env:SystemRoot\System32\shutdown.exe" /r /t 0
             Write-RunnerLog 'restart-command-result' @{exitCode=$LASTEXITCODE}
             if ($LASTEXITCODE -eq 0) { return }
-            $entry.result = New-Result 'failed' ('shutdown.exe returned code ' + $LASTEXITCODE)
+            $entry.result = New-Result 'failed' ('shutdown.exe returned code ' + $LASTEXITCODE) -Code 'RESTART_FAILED'
         } elseif ($job.action -eq 'windows-update' -and $settings.channel -eq 'windows-update') {
             $entry.result = Invoke-WindowsUpdates -Packages ([string[]]@($job.packages)) -Excluded $(if ($job.PSObject.Properties['excluded']) { $job.excluded })
         } elseif ($job.action -eq 'winget' -and $settings.channel -eq 'winget') {

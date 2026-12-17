@@ -1,0 +1,5 @@
+{
+  "linux": {"account":"root","patch":true,"bulk":false,"reboot":false,"remove":false,"update":false,"tuf":true},
+  "windows-update": {"account":"SYSTEM","patch":true,"bulk":false,"reboot":false,"remove":false,"update":false,"tuf":true},
+  "winget": {"account":"user","patch":true,"bulk":false,"reboot":false,"remove":false,"update":false,"tuf":true}
+}

@@ -1,6 +1,9 @@
-# Patchplan
+# Patchplan Enterprise
 
-**Version 2.0.158** · Self-hosted patch management for Linux and Windows
+
+**Version 3.0.0 — development candidate** · Self-hosted patch management for Linux and Windows
+
+The server and active agents now target 3.0.0. This source candidate is not a verified production release. See [implementation status and acceptance gates](docs/3.0-IMPLEMENTATION.md). [Server security and enrollment](docs/SERVER-SECURITY.md) describes the required deployment and policy migration. [Agent architecture](docs/AGENT-ARCHITECTURE.md) defines the distribution requirements.
 
 Find which hosts need updates, schedule a pilot rollout and verify the result from a single web console. Patchplan tracks Windows Update and WinGet separately and runs Linux vulnerability scans centrally with Trivy.
 
@@ -19,16 +22,10 @@ Find which hosts need updates, schedule a pilot rollout and verify the result fr
 
 ![Patches showing reported updates and host selection with sample data](docs/images/patchplan-patch-management.png)
 
-## Choose a security mode
+## Enterprise access
 
-| Capability | Home | Enterprise (default) |
-|---|---|---|
-| Console access | One local administrator | HTTPS gateway with SSO and workspace roles |
-| Agent identity | Per-channel token | Enrollment code, device certificate and per-channel token |
-| Agent downloads | Trusted HTTPS proxy and registered client address | Authenticated gateway and verified client certificate |
-| Two-person release approval | Unavailable | Optional with two distinct administrators |
-
-For Enterprise, follow the [gateway and certificate setup](deployment/SECURITY.md) before starting the service. For a private lab, configure [Home mode](#home-mode) before deployment.
+Configure the [HTTPS gateway, SSO, roles and device certificates](deployment/SECURITY.md) before starting Patchplan. All agents require certificate-bound enrollment. Keep the backend private.
+Back up the database before upgrading. Existing channels without certificate bindings cannot authenticate. Provision device certificates and issue fresh enrollment codes for those channels. Remove retired services and credentials separately after confirming migration.
 
 ## Install
 
@@ -48,34 +45,10 @@ PATCHPLAN_TIMEZONE=Europe/Stockholm
 
 Use a zone such as `America/New_York` or `Etc/UTC` if appropriate. When upgrading from a release that used Stockholm time, set `Europe/Stockholm` to preserve existing schedule times. Review and resave schedules if you later change the time zone.
 
-### Home mode
-
-Add these settings to `.env` before starting:
-
-```dotenv
-PATCHPLAN_SECURITY_MODE=home
-PATCHPLAN_HOME_USERNAME=admin
-PATCHPLAN_HOME_PASSWORD='use-a-unique-password-of-at-least-12-characters'
-PATCHPLAN_ORIGIN=https://patchplan.example.com
-```
-
-For a local test on the Docker host, use `PATCHPLAN_LISTEN_IP=127.0.0.1`, `PATCHPLAN_PORT=8087` and `PATCHPLAN_ORIGIN=http://localhost:8087`. Open the configured origin and sign in. Home sessions end after 12 hours, when the user signs out, or when the container restarts.
-
-### Home reverse proxy
-
-For LAN or VPN access, preserve the external `Host` header and keep the backend private. Existing agents can poll and report without a trusted proxy list. For Home agent downloads, set the immediate proxy addresses as seen by the Patchplan container. You can mix individual addresses and IPv4 or IPv6 CIDRs.
-
-```dotenv
-PATCHPLAN_AGENT_TRUSTED_PROXIES=192.0.2.9,10.42.8.0/28,2001:db8:42::/64
-```
-
-Replace these examples with your own proxy addresses. On Kubernetes, restrict backend access to the ingress controller and use a dedicated ingress range. Avoid trusting a shared pod network. Invalid prefixes and `/0` prevent startup.
-
-The proxy must overwrite client-supplied forwarding headers, set `X-Forwarded-Proto` to `https` and place the actual agent IP last in `X-Forwarded-For`. For Enterprise, configure gateway authentication and client certificates separately.
 
 ### Deploy
 
-Choose the security mode and image in `.env`. Enterprise mode is the default and requires a trusted HTTPS gateway with SSO and workspace roles. Home mode provides local administrator sign-in.
+Configure the image, HTTPS origins and gateway secret in the deployment environment.
 
 For a published Docker Hub image:
 
@@ -102,7 +75,7 @@ The Compose service stores workspace data in the persistent `workspace-data` vol
 | Host inventory | Add and group hosts, review automatic rollout status and manage inventory. |
 | Agent status | Review contacts, channels, credentials and agent logs. |
 | Package inventory | Search by package or KB and use **Show hosts** to find installations. |
-| Administration → Agent signing | Manage signed releases and review reported signing modes. |
+| Administration → Agent trust | Manage signed releases and review reported signing modes. |
 | Patch management → Patches | Compare installed and repository versions, inspect update offers and queue patches. |
 | Scheduling | Manage patch and reboot jobs and review per-host results. |
 | Vulnerabilities | Review Linux OS package findings from Trivy. |
@@ -117,51 +90,23 @@ CSV host imports use `hostname,os,site,environment,group` with optional `team` a
 
 ## Agents
 
-Add the host in **Host inventory**, then open **Agent status → Manage token** and select its channel. Use the bootstrap command shown in the credential dialog. Enterprise installations also need the matching device certificate. Set `PATCHPLAN_AGENT_ORIGIN` when agents use a different HTTPS origin from the console.
+Use [independent agent packaging and deployment](docs/NATIVE.md). Keep private keys outside the server.
+
+Add the host in **Host inventory**, then open **Agent status → Manage token** and select its channel. Enterprise installations also need the matching device certificate. Set `PATCHPLAN_AGENT_ORIGIN` when agents use a different HTTPS origin from the console.
 
 | Channel | Requirements |
 |---|---|
-| Linux | Root installation, systemd or Alpine OpenRC, `flock`, Python 3.8+ for installation and legacy migration, and APT, DNF, APK or Zypper on openSUSE Leap. With HTTPS, enabled automatic updates or a queued agent update can migrate supported Python installs to the Go runtime. See the [Go agent notes](agents/go/README.md). |
-| Windows Update | Elevated 64-bit Windows PowerShell 5.1. The scheduled task runs as SYSTEM and follows the host update policy, including WSUS. |
-| WinGet | Install for the intended user. The user task runs while that account is signed in. Machine-wide mode requires PowerShell 7 and Microsoft.WinGet.Client installed for all users. |
+| Linux | Root installation from a verified local release, systemd or Alpine OpenRC, Python 3, flock, shadow user management and APT, DNF, APK or Zypper on openSUSE Leap. |
+| Windows Update | Elevated 64-bit Windows PowerShell 5.1. SYSTEM task follows local Windows Update/WSUS policy. |
+| WinGet | The user's own task, or machine-wide mode with PowerShell 7 and Microsoft.WinGet.Client installed for all users. |
 
-For Home mode, register a host with its actual client IP, or a hostname/FQDN that resolves to that IP inside the Patchplan container. The signed Linux bootstrap link expires after 15 minutes. If curl or wget reports HTTP 401, use **Refresh Linux command** and copy the full command, including its download ticket.
-
-For a Home-mode Linux installation:
-
-```bash
-cd agents/linux
-sudo bash install.sh https://patchplan.example.com
-```
-
-For Windows, download the channel-specific `Get-PatchplanAgent.ps1` from **Agent status → Install agent** and run it on the registered host. This bootstrap retrieves the rendered Windows runtime from your Patchplan server; do not install or update a Windows host by running the placeholder `Runner.ps1` or `Install-Runner.ps1` directly from the source archive.
-
-For Windows Update:
-
-```powershell
-.\Get-PatchplanAgent.ps1 -Channel windows-update
-```
-
-Use `-Channel winget` for the WinGet agent and its separate token. Use `--allow-http` on Linux or `-AllowHttp` on Windows only for a direct HTTP agent test. Agent file downloads through Patchplan require HTTPS.
-
-In **Agent status**, **Update agent** queues a newer agent version for one channel, **Migrate to Go** queues a runtime migration for an eligible Python agent, and **Update all agents** queues every eligible registered channel. Automatic runtime updates are disabled by default. To enable them, set `PATCHPLAN_AGENT_AUTO_UPDATE=true` on the server and recreate the container. Updates wait until the channel can poll without active maintenance or an unreported result. They preserve registration and agent configuration. Supported Linux Python installs can migrate to Go through this flow; a watchdog restores Python if Go does not check in. Windows Update and WinGet remain PowerShell agents. See the [Go agent notes](agents/go/README.md) for supported hosts and current limitations.
-
-Agents older than 2.0.29 need a one-time local update. On Linux, run `sudo bash install.sh --update`. To update Windows without changing its registration, download a fresh channel-specific `Get-PatchplanAgent.ps1` from **Agent status → Install agent** and run `Get-PatchplanAgent.ps1 -Channel windows-update -Update` in elevated PowerShell. For per-user WinGet, use `-Channel winget -Update` as the installed Windows user. Add `-WinGetSystem` for a system-wide WinGet installation. The updater retrieves the rendered runtime from Patchplan and refuses to replace files while the agent is running.
-
-On Alpine, install bootstrap prerequisites as root with `apk add bash python3 util-linux shadow musl-utils ca-certificates`. The agent uses an OpenRC service. On openSUSE Leap it uses a systemd timer. Alpine and Leap package offers do not include security advisory classification. Tumbleweed and transactional openSUSE editions use a different update workflow.
-
-If a Windows or Linux Go agent repeatedly fails to resume a journaled job, an administrator can queue a runtime update. The recovery update requires HTTPS and an idle host with no job in the server's running state. It preserves any unknown job and its local journal for verification. A Windows candidate also runs an inventory probe before installation, and its previous runner is retained until polling succeeds.
+Install a verified release via [native deployment](docs/NATIVE.md) and [independent trust setup](docs/LOCKED.md). For explicit maintenance flags, Guard configuration and local removal see the [3.0.0 guide](docs/3.0-IMPLEMENTATION.md). Five-minute codes are exchanged once over HTTPS. Enterprise retains device certificate binding. Guard is independently deployed. Per-user WinGet is inventory-only.
 
 ## Agent signing
 
-**Optional pilot, disabled by default.** Open **Administration → Agent signing** to export a package for Linux AMD64, Linux ARM64 or Windows AMD64. Review and sign the files outside Patchplan. Keep private keys in the signing environment.
+The 3.0.0 candidate supports [locally controlled agent updates](docs/NATIVE.md). An administrator can request a check on an eligible machine. The machine selects its source and requires an independent release approval. The server cannot supply an installer, command, key or route through this request. The server catalog is for review. Agent status → Permissions shows reported access and local policy checks. A compromised console can falsify these reports.
 
-1. Provision public trust separately on the server and hosts. Start with Audit on a pilot host.
-2. On Windows, sign the executable, bind its final digest and sign the PowerShell scripts with Authenticode. Sign the release manifest with Ed25519 for both platforms.
-3. Import the signed JSON. With `dual: true`, a different Enterprise administrator must review and publish the release.
-4. Request an update in **Agent status** or use configured automatic updates. Publishing makes a newer version eligible at an idle HTTPS poll.
-
-Test installation, updates and recovery before enabling Enforced. See the [signing guide](docs/AGENT-SIGNING.md) for profiles, offline verification, key rotation and limitations.
+Agents below 2.0.158 are rejected. Versions from 2.0.158 through 2.1.x can report inventory during migration. Replace these agents locally before relying on host-side enforcement. An upgrade without an explicit profile starts with maintenance disabled. Read [migration and test instructions](docs/LOCKED.md) before upgrading.
 
 ## SBOM and integrations
 
@@ -240,7 +185,6 @@ Operators and administrators can choose **Queue inventory scan** for a registere
 
 - Open **Agent status → Agent logs** to review events, the latest installation and the latest reboot. When the agent reports package manager output, it is visible under **Latest installation** and in the matching entry in **Run history**.
 - Check **Last contact** in **Agent status**. On Linux with systemd, run `sudo journalctl -u patchplan-agent-go.service -n 40` for Go or `sudo journalctl -u patchplan-agent.service -n 40` for Python. For Windows Update, inspect the **Patchplan Agent - Windows Update** task and `%ProgramFiles%\\PatchplanAgent - Windows Update\\runner.log`.
-- If a Home-mode agent download is denied, check the container log for `Patchplan agent download denied`. Confirm that `proxyPeer`, `clientIp` and the host record match the proxy and agent network path.
 - For an uncertain maintenance result, open **Scheduling → Run history → View host results**. Patchplan requests a fresh inventory automatically. Wait for a complete scan, then verify that the host is idle and has no pending restart before using **Release after verification**. Partial or failed inventory is not enough to release the host.
 - To remove an agent and host, choose **Properties → Delete host** on the host card. For a disconnected host stuck in removal, an administrator can use **Force removal**. Patchplan revokes credentials, removes schedule targets and preserves run history. Remaining agent files or tasks may need local cleanup.
 
@@ -286,7 +230,7 @@ docker compose stop workspace
 docker compose run --rm --no-deps --entrypoint node workspace backup.mjs patchplan-TIMESTAMP-UUID.sqlite
 ```
 
-The command creates a separate verified restored.sqlite inside the data volume. It refuses to overwrite an existing restore. Plans and report schedules are disabled, waiting jobs cancelled, running jobs marked unknown and pending agent upgrades cleared. Keep the original database and all its SQLite sidecars together. Test the restored file in a separate isolated volume as patchplan.sqlite with no old WAL or SHM files. Review agent identities, pending removals, alert recipients, policies and schedules before reconnecting agents. Restart the original instance with `docker compose start workspace` after a rehearsal.
+The command creates a separate verified restored.sqlite inside the data volume. It refuses to overwrite an existing restore. Plans and report schedules are disabled, waiting jobs cancelled, running jobs marked unknown and pending agent upgrades cleared, outstanding enrollment codes invalidated and reservations cleared for cancelled/unconfirmed jobs. Keep the original database and all its SQLite sidecars together. Test the restored file in a separate isolated volume as patchplan.sqlite with no old WAL or SHM files. Review agent identities, pending removals, alert recipients, policies and schedules before reconnecting agents. Restart the original instance with `docker compose start workspace` after a rehearsal.
 
 Run `PATCHPLAN_TIMEZONE=Europe/Stockholm node scripts/benchmark.mjs` to measure synthetic 500 and 1,000 host datasets with 100 packages per host. The process-local inventory cache retains at most eight small pages and invalidates on inventory writes. Compare first reads and repeated reads separately.
 
@@ -295,3 +239,8 @@ Run `PATCHPLAN_TIMEZONE=Europe/Stockholm node scripts/benchmark.mjs` to measure 
 Copyright (C) 2026 Dick Stenqvist (dosenthegit) and Patchplan contributors. Patchplan code and documentation are licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE). This applies to Patchplan itself, not to third-party components. Components included with the Docker image keep their own licenses and notices; for example, Trivy is under Apache License 2.0, documented in `licenses/trivy/`. Review each component’s terms before redistributing the image. Source availability requirements apply when you distribute Patchplan or make a modified version available for network use.
 
 [Security](deployment/SECURITY.md) · [Docker Hub](https://hub.docker.com/r/d0sn/patchplan) · [GitHub](https://github.com/dosenthegit/patchplan)
+
+
+### Agent enrollment
+
+See [Agent enrollment](docs/ENROLLMENT.md) for the guided certificate-bound installation workflow.

@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { rootCertificates } from 'node:tls';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
@@ -10,11 +11,10 @@ import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { scheduler, wallTime } from '../schedule.mjs';
-import { homeLogin } from '../home-login.mjs';
 import { agentBootstrap, agentBundle, agentRuntime, downloadProxyContext, matchesHostAddress } from '../agent-download.mjs';
 
 const minute=60_000;
-function setup(t,{existing=false,enterprise=false,agentRelease,autoUpdate=false,centralTrivy=false,goRuntimeBundle}={}) {
+function setup(t,{existing=false,agentRelease,autoUpdate=false,centralTrivy=false,goRuntimeBundle,signing,windowsRuntimeArtifact}={}) {
   const db=new DatabaseSync(':memory:');
   t.after(()=>db.close());
   const migrate=file=>db.exec(readFileSync(new URL('../drizzle/'+file,import.meta.url),'utf8'));
@@ -27,17 +27,28 @@ function setup(t,{existing=false,enterprise=false,agentRelease,autoUpdate=false,
   const advance=amount=>{now+=amount;};
   const hosts=['one','two'].map(id=>({id,name:id,os:'Windows',site:'QA',group:'QA',env:'Test'}));
   db.prepare('INSERT INTO rollout_workspace (id,revision,payload) VALUES (1,1,?)').run(JSON.stringify({hosts}));
-  const schedule=scheduler(db,()=>now,{enterprise,agentRelease,autoUpdate,centralTrivy,runtimeBundle:agentRuntime,goRuntimeBundle});
-  const api=(path,body,token,params)=>schedule.api('/api/'+path,body?'POST':'GET',body??{},
-    token?'Bearer '+token:undefined,new URLSearchParams(params));
-  const register=(host,channel)=>api('schedule/runner',{host,channel}).token;
+  const schedule=scheduler(db,()=>now,{agentRelease,autoUpdate,centralTrivy,runtimeBundle:agentRuntime,goRuntimeBundle,signing,windowsRuntimeArtifact});
+  const devices=new Map();
+  const api=(path,body,token,params)=>{
+    if(path==='schedule/runner' && !body.revoke && !body.fingerprint)body={...body,fingerprint:createHash('sha256').update(body.host).digest('hex')};
+    const fp=devices.get(token)||body?.fingerprint;
+    const result=schedule.api('/api/'+path,body?'POST':'GET',body??{},token?'Bearer '+token:undefined,new URLSearchParams(params),fp);
+    if(result?.token)devices.set(result.token,fp);
+    return result;
+  };
+  const register=(host,channel)=>{
+    const code=api('schedule/runner',{host,channel}).token;
+    const token=api('runner/enroll',{channel},code).token;
+    db.prepare('UPDATE schedule_runner SET agent_version=? WHERE host=? AND channel=?').run('2.2.0',host,channel);
+    return token;
+  };
   const poll=(token,options={reserveJob:true})=>api('runner/poll',options,token).job;
   const claim=(token,job)=>api('runner/poll',{claim:{id:job.id,reservation:job.reservation}},token).accepted;
   const inventory=(token,snapshot={system:{},updateState:'ok',repoState:'ok',updates:[],repos:[]})=>api('runner/poll',{inventory:snapshot},token);
   const plan=(action,targets=['one'],window=60)=>api('schedule/plans',{name:action,action,targets,window,parallel:1,
     wall:wallTime(now+minute),repeat:'once',scope:'selected',all:true,confirmReboot:true}).id;
   const results=id=>api('schedule/result',null,null,{id}).rows;
-  return {advance,api,claim,db,inventory,plan,poll,register,results,schedule,time:()=>now};
+  return {devices,advance,api,claim,db,inventory,plan,poll,register,results,schedule,time:()=>now};
 }
 test('an unacknowledged offer expires and a late acknowledgement is rejected',t=>{
   const f=setup(t,{existing:true}), token=f.register('one','windows-update');
@@ -149,20 +160,14 @@ test('host removal waits for both Windows channels and cancels pending patch wor
   assert.throws(()=>f.plan('reboot'),/being removed/);
   assert.equal(f.poll(windows,{}),null);
   const status=()=>f.api('schedule/host-removal').removals;
-  assert.equal(status().find(x=>x.channel==='windows-update').state,'upgrade');
-  const check=(token,options)=>f.api('runner/poll',options,token);
-  assert.equal(check(windows,{supportsRemoval:true}).removal.id,request.id);
-  assert.throws(()=>check(winget,{removalResult:{id:request.id,ok:true}}),/matching/);
-  check(windows,{removalResult:{id:request.id,ok:true}});
-  assert.equal(status().find(x=>x.channel==='windows-update').state,'done');
-  assert.ok(f.api('schedule').inventory.some(x=>x.id==='one'));
-  assert.equal(check(winget,{supportsRemoval:true}).removal.id,request.id);
-  check(winget,{removalResult:{id:request.id,ok:false,detail:'Permission error'}});
-  assert.equal(status().find(x=>x.channel==='winget').detail,'Permission error');
-  check(winget,{removalResult:{id:request.id,ok:true}});
+  for (const [channel,credential] of [['windows-update',windows],['winget',winget]]) {
+    assert.equal(f.api('runner/poll',{supportsRemoval:true},credential).removal,undefined);
+    assert.throws(()=>f.api('runner/poll',{removalResult:{id:request.id,ok:true}},credential),/administrator/);
+    f.api('schedule/host-removal',{host:'one',action:'confirm-local-removal',channel,confirmed:true});
+  }
   assert.deepEqual(status(),[]);
   assert.ok(!f.api('schedule').inventory.some(x=>x.id==='one'));
-  assert.throws(()=>check(windows,{supportsRemoval:true}),/credentials/);
+  assert.throws(()=>f.poll(windows),/credentials/);
   assert.deepEqual(f.api('schedule/targets',null,null,{id:plan}).targets,[]);
   assert.equal(f.results(oldOffer.id)[0].state,'cancelled');
 });
@@ -184,15 +189,15 @@ test('an administrator can recover a dispatched removal per channel after verify
   const route='schedule/host-removal';
   const remove=f.api(route,{host:'one',confirmed:true});
   const confirm=(channel,confirmed=true)=>f.api(route,{host:'one',action:'confirm-local-removal',channel,confirmed});
-  assert.throws(()=>confirm('windows-update'),/dispatched/);
+  assert.throws(()=>confirm('invalid'),/pending/);
   const poll=(token,options)=>f.api('runner/poll',options,token);
-  assert.equal(poll(windows,{supportsRemoval:true}).removal.id,remove.id);
-  poll(windows,{removalResult:{id:remove.id,ok:false,detail:'Directory is in use'}});
+  assert.equal(poll(windows,{supportsRemoval:true}).removal,undefined);
+  assert.throws(()=>poll(windows,{removalResult:{id:remove.id,ok:false}}),/administrator/);
   assert.throws(()=>confirm('windows-update',false),/confirm/);
   assert.equal(confirm('windows-update').finished,null);
   assert.equal(f.api(route).removals.find(row=>row.channel==='windows-update').state,'done');
   assert.equal(f.api(route).removals.find(row=>row.channel==='winget').state,'waiting');
-  assert.equal(poll(winget,{supportsRemoval:true}).removal.id,remove.id);
+  assert.equal(poll(winget,{supportsRemoval:true}).removal,undefined);
   assert.ok(confirm('winget').finished);
   assert.ok(confirm('winget').finished);
   assert.deepEqual(f.api(route).removals,[]);
@@ -369,14 +374,6 @@ test('OS version comes from the newest usable inventory of the registered OS fam
   assert.equal(version(),'24.04');
 });
 
-test('a Home agent download is scoped to an active credential and channel',t=>{
-  const f=setup(t), token=f.register('one','windows-update');
-  assert.equal(f.schedule.downloadHost('Bearer '+token,'','windows-update').id,'one');
-  assert.throws(()=>f.schedule.downloadHost('Bearer '+token,'','winget'),{status:401});
-  f.api('schedule/runner',{host:'one',channel:'windows-update',revoke:true});
-  assert.throws(()=>f.schedule.downloadHost('Bearer '+token,'','windows-update'),{status:401});
-});
-
 test('Enterprise download checks the certificate and leaves the code available for enrollment',t=>{
   const f=setup(t,{enterprise:true}), fingerprint='b'.repeat(64);
   const register=()=>f.api('schedule/runner',{host:'one',channel:'winget',fingerprint}).token;
@@ -391,7 +388,7 @@ test('Enterprise download checks the certificate and leaves the code available f
   assert.throws(()=>f.schedule.downloadHost(auth,fingerprint,'winget'),{status:401});
 });
 
-test('Home uses the final client hop only from a trusted HTTPS proxy',async ()=>{
+test('Proxy handling uses the final client hop only from a trusted HTTPS proxy',async ()=>{
   const context=downloadProxyContext('172.21.0.1');
   assert.deepEqual(context('172.21.0.2','192.0.2.10','https'),{peer:'172.21.0.2',error:'proxy_not_trusted'});
   assert.equal(context('172.21.0.1','192.0.2.10','http').error,'proxy_https_header_invalid');
@@ -404,28 +401,14 @@ test('Home uses the final client hop only from a trusted HTTPS proxy',async ()=>
   assert.equal(await matchesHostAddress('localhost','127.0.0.1'),true);
 });
 
-test('the prepared bootstrap carries the agent origin and Windows channel without credentials',()=>{
+test('legacy bootstrap entry points refuse executable downloads without returning credentials',()=>{
   const origin='https://agents.example.invalid';
-  const windows=agentBootstrap('windows-update',origin).body;
-  assert.ok(windows.includes("if (-not $Server) { $Server = [uri]'"+origin+"' }"));
-  assert.ok(windows.includes("if (-not $Channel) { $Channel = 'windows-update' }"));
-  assert.match(windows,/function Invoke-PatchplanRequest/);
-  assert.doesNotMatch(windows,/# PATCHPLAN_TRANSPORT|# PATCHPLAN_DEFAULTS|enroll-[a-f0-9]{64}/);
-  const winGet=agentBootstrap('winget',null).body;
-  assert.ok(winGet.includes("if (-not $Channel) { $Channel = 'winget' }"));
-  assert.doesNotMatch(winGet,/\$Server = \[uri\]'/);
-  assert.ok(agentBootstrap('linux',origin).body.includes("default_server='"+origin+"'"));
+  for(const channel of ['windows-update','winget','linux']){
+    const source=agentBootstrap(channel,origin).body;
+    assert.match(source,/Server bootstrap is disabled/);
+    assert.doesNotMatch(source,/Invoke-PatchplanRequest|curl |wget |Invoke-WebRequest|enroll-[a-f0-9]{64}/);
+  }
   assert.ok(Object.hasOwn(agentBundle('windows-update','test').files,'Transport.ps1'));
-});
-
-test('Home console uses HTTPS except on loopback or in explicitly enabled HTTP tests',()=>{
-  const secure = homeLogin({});
-  assert.equal(secure.allowsOrigin('https://patchplan.example.com'),true);
-  assert.equal(secure.allowsOrigin('http://127.0.0.1:8087'),true);
-  assert.equal(secure.allowsOrigin('http://localhost:8087'),true);
-  assert.equal(secure.allowsOrigin('http://[::1]:8087'),true);
-  assert.equal(secure.allowsOrigin('http://patchplan.example.com'),false);
-  assert.equal(homeLogin({PATCHPLAN_HOME_ALLOW_HTTP:'true'}).allowsOrigin('http://patchplan.example.com'),true);
 });
 
 test('scan requests stay isolated by channel and rejected or partial reports retry after an hour',t=>{
@@ -632,100 +615,19 @@ test('a failed inventory without package data respects the retry interval',t=>{
   assert.equal(f.api('runner/poll',flags,token).inventoryDue,true);
 });
 
-test('runtime updates require a newer release, an idle registered channel and HTTPS',t=>{
-  for (const autoUpdate of [false,true]) {
-    const f=setup(t,{agentRelease:'2.0.30',autoUpdate}), token=f.register('one','windows-update');
-    const poll=(agentVersion,secure=true,checkAgentUpdate=false)=>f.schedule.api('/api/runner/poll','POST',
-      {agentVersion,checkAgentUpdate,reserveJob:true},'Bearer '+token,new URLSearchParams(),'',secure);
-    assert.equal(poll('2.0.29',false,true).update,null);
-    assert.equal(poll('2.0.29').agentUpdateAvailable,autoUpdate?true:undefined);
-    f.api('schedule/agent-update',{host:'one',channel:'windows-update'});
-    const update=poll('2.0.29',true,true).update;
-    assert.equal(update.channel,'windows-update');
-    assert.deepEqual(Object.keys(update.files),['Runner.ps1']);
-    const runtime=Buffer.from(update.files['Runner.ps1'],'base64').toString('utf8');
-    assert.match(runtime,/function Get-PatchplanInventory/);
-    assert.match(runtime,/function Invoke-PatchplanRequest/);
-    f.plan('reboot'); f.advance(minute);
-    const job=poll('2.0.29').job;
-    assert.ok(f.claim(token,job));
-    assert.equal(poll('2.0.29',true,true).update,null);
-    assert.equal(poll('2.0.31',true,true).update,null);
-    assert.equal(f.api('schedule/agents').runners[0].update_requested,null);
-  }
+test('server refuses old clients and offers no executable or mutable operation to migration clients',t=>{
+ const f=setup(t,{agentRelease:'2.2.0',autoUpdate:true}), token=f.register('one','windows-update');
+ f.plan('reboot');f.advance(minute);
+ for(const agentVersion of ['2.0.157','1.99.999','0.0.1','2.1','2.00.158',null])assert.throws(()=>f.poll(token,{agentVersion}),/2.0.158/);
+ for(const agentVersion of ['2.0.158','2.1.6']){
+  assert.equal(f.poll(token,{agentVersion,reserveJob:true}),null);
+  assert.equal(f.api('runner/poll',{agentVersion,checkAgentUpdate:true},token).update,null);
+  assert.throws(()=>f.api('runner/poll',{claim:{}},token),/Migration/);
+ }
+ assert.equal(f.poll(token,{agentVersion:'2.2.0',reserveJob:true}).action,'reboot');
+ assert.throws(()=>f.api('runner/poll',{windowsRuntimeArtifact:'a'.repeat(64)},token),/External deployment/);
+ assert.throws(()=>f.api('runner/go-stage',{},token),/External deployment/);
 });
-
-test('Go runtime updates are versioned, architecture-specific and HTTPS-only',t=>{
-  const manifest=(architecture,version)=>({version,channel:'linux',runtime:'go',architecture,sha256:'a'.repeat(64)});
-  const f=setup(t,{agentRelease:'2.0.30',autoUpdate:false,goRuntimeBundle:manifest});
-  f.db.prepare('UPDATE rollout_workspace SET payload=? WHERE id=1').run(JSON.stringify({hosts:[{id:'one',name:'one',os:'Linux',site:'QA',group:'QA',env:'Test'}]}));
-  const token=f.register('one','linux');
-  const poll=(secure,architecture='amd64')=>f.schedule.api('/api/runner/poll','POST',{
-    agentRuntime:'go',agentVersion:'2.0.29',architecture,checkAgentUpdate:true
-  },'Bearer '+token,new URLSearchParams(),'',secure);
-  assert.equal(poll(true).update,null);
-  assert.equal(f.api('schedule/agents').runners[0].update_available,true);
-  assert.equal(f.api('schedule/agent-update',{host:'one',channel:'linux'}).queued,true);
-  assert.equal(poll(false).update,null);
-  assert.deepEqual(poll(true).update,manifest('amd64','2.0.30'));
-  assert.throws(()=>poll(true,'mips64'),error=>error.status===400);
-});
-
-test('Python Linux agents receive a Go migration only when explicitly or automatically enabled and idle',t=>{
-  const manifest={version:'2.0.87',channel:'linux',runtime:'go',architecture:'amd64',sha256:'b'.repeat(64),serviceFiles:{}};
-  for (const autoUpdate of [false,true]) {
-    const f=setup(t,{agentRelease:'2.0.87',autoUpdate,goRuntimeBundle:()=>manifest});
-    const data=JSON.parse(f.db.prepare('SELECT payload FROM rollout_workspace').get().payload);
-    data.hosts[0].os='Linux';
-    f.db.prepare('UPDATE rollout_workspace SET payload=? WHERE id=1').run(JSON.stringify(data));
-    const token=f.register('one','linux');
-    const poll=body=>f.schedule.api('/api/runner/poll','POST',body,'Bearer '+token,new URLSearchParams(),'',true);
-    const snapshot={system:{},updateState:'ok',repoState:'ok',updates:[],repos:[]};
-    poll({agentRuntime:'python',agentVersion:'2.0.87',inventory:snapshot});
-    const runner=f.api('schedule/agents').runners[0];
-    assert.equal(runner.update_available,false);
-    assert.equal(runner.migration_available,true);
-    if (!autoUpdate) assert.deepEqual(f.api('schedule/agent-update',{host:'one',channel:'linux'}),{queued:true});
-    const reply=poll({agentRuntime:'python',agentVersion:'2.0.87',agentMigrationBridge:true,
-      architecture:'amd64',reserveJob:true});
-    assert.deepEqual(reply.goMigration,manifest);
-    assert.equal(f.api('schedule/agents').runners[0].update_requested!==null,!autoUpdate);
-  }
-});
-
-test('Python-to-Go migration is deferred while maintenance work is offered',t=>{
-  const manifest={version:'2.0.87',channel:'linux',runtime:'go',architecture:'amd64',sha256:'c'.repeat(64),serviceFiles:{}};
-  const f=setup(t,{agentRelease:'2.0.87',autoUpdate:true,goRuntimeBundle:()=>manifest});
-  const data=JSON.parse(f.db.prepare('SELECT payload FROM rollout_workspace').get().payload);
-  data.hosts[0].os='Linux';
-  f.db.prepare('UPDATE rollout_workspace SET payload=? WHERE id=1').run(JSON.stringify(data));
-  const token=f.register('one','linux');
-  const poll=body=>f.schedule.api('/api/runner/poll','POST',body,'Bearer '+token,new URLSearchParams(),'',true);
-  poll({agentRuntime:'python',agentVersion:'2.0.87',inventory:{system:{},updateState:'ok',repoState:'ok',updates:[],repos:[]}});
-  f.plan('reboot',['one']); f.advance(minute);
-  const reply=poll({agentRuntime:'python',agentVersion:'2.0.87',agentMigrationBridge:true,
-    architecture:'amd64',reserveJob:true});
-  assert.ok(reply.job);
-  assert.equal(reply.goMigration,undefined);
-});
-
-test('2.0.84 Linux agents get the bridge update before Go migration is offered',t=>{
-  const manifest={version:'2.0.87',channel:'linux',runtime:'go',architecture:'amd64',sha256:'d'.repeat(64),serviceFiles:{}};
-  const f=setup(t,{agentRelease:'2.0.87',autoUpdate:true,goRuntimeBundle:()=>manifest});
-  const data=JSON.parse(f.db.prepare('SELECT payload FROM rollout_workspace').get().payload);
-  data.hosts[0].os='Linux';
-  f.db.prepare('UPDATE rollout_workspace SET payload=? WHERE id=1').run(JSON.stringify(data));
-  const token=f.register('one','linux');
-  const poll=body=>f.schedule.api('/api/runner/poll','POST',body,'Bearer '+token,new URLSearchParams(),'',true);
-  const update=poll({agentVersion:'2.0.81',checkAgentUpdate:true}).update;
-  assert.equal(update.version,'2.0.87');
-  const bridge=Buffer.from(update.files['patchplan-runner.py'],'base64').toString('utf8');
-  assert.match(bridge,/agentMigrationBridge/);
-  const reply=poll({agentRuntime:'python',agentVersion:'2.0.87',agentMigrationBridge:true,architecture:'amd64',
-    inventory:{system:{},updateState:'ok',repoState:'ok',updates:[],repos:[]}});
-  assert.deepEqual(reply.goMigration,manifest);
-});
-
 test('interactive WinGet launcher forwards the runner arguments and waits without showing a window',()=>{
   const installer=readFileSync(new URL('../agents/windows/Install-Runner.ps1',import.meta.url),'utf8');
   const source=/\$launcherSource = @'\r?\n([\s\S]+?)\r?\n'@/.exec(installer)[1];
@@ -749,19 +651,9 @@ test('interactive WinGet launcher forwards the runner arguments and waits withou
   assert.equal(exit,7);
 });
 
-test('bulk agent updates queue each older registered channel only once',t=>{
-  const f=setup(t,{agentRelease:'2.0.34'});
-  for (const [host,channel,agentVersion] of [
-    ['one','windows-update','2.0.30'],['one','winget','2.0.32'],['two','windows-update','2.0.34']
-  ]) {
-    const token=f.register(host,channel);
-    f.api('runner/poll',{agentVersion},token);
-  }
-  assert.deepEqual(f.api('schedule/agent-update',{all:true}),{queued:2});
-  assert.deepEqual(f.api('schedule/agent-update',{all:true}),{queued:0});
-  assert.deepEqual(f.api('schedule/agents').runners.filter(row=>row.update_requested!=null).map(row=>row.host),['one','one']);
+test('remote upgrades are retired for both single and bulk requests',t=>{
+ const f=setup(t);for(const b of [{all:true},{host:'one',channel:'winget'}])assert.throws(()=>f.api('schedule/agent-update',b),/externally/);
 });
-
 test('Trivy queues independently, authenticates the Linux host and records daily scan outcomes',t=>{
   const f=setup(t);
   const data=JSON.parse(f.db.prepare('SELECT payload FROM rollout_workspace').get().payload);
@@ -899,19 +791,19 @@ test('a Go agent with a damaged journal reports the interrupted job and requests
   data.hosts.push({id:'linux',name:'Lab Linux',os:'Linux',site:'QA',group:'QA',env:'Test'});
   f.db.prepare('UPDATE rollout_workspace SET payload=?').run(JSON.stringify(data));
   const linux=f.register('linux','linux'), inventory={system:{},updateState:'ok',repoState:'ok',updates:[],repos:[]};
-  f.api('runner/poll',{agentRuntime:'go',agentVersion:'2.0.87',inventory,trivyEvidence:true},linux);
+  f.api('runner/poll',{agentRuntime:'go',agentVersion:'2.2.0',inventory,trivyEvidence:true},linux);
   f.plan('linux',['linux']);
   f.advance(minute);
-  const job=f.api('runner/poll',{agentRuntime:'go',agentVersion:'2.0.87',reserveJob:true},linux).job;
+  const job=f.api('runner/poll',{agentRuntime:'go',agentVersion:'2.2.0',reserveJob:true},linux).job;
   assert.ok(job);
   assert.equal(f.api('runner/poll',{claim:{id:job.id,reservation:job.reservation}},linux).accepted,true);
   f.api('schedule/vulnerabilities',{host:'linux',action:'scan'});
 
-  const recovery=f.api('runner/poll',{agentRuntime:'go',agentVersion:'2.0.87',trivyEvidence:true,
+  const recovery=f.api('runner/poll',{agentRuntime:'go',agentVersion:'2.2.0',trivyEvidence:true,
     agentRecovery:{journalInvalid:true}},linux);
   assert.equal(recovery.inventoryDue,true);
   assert.equal(f.results(job.id)[0].state,'unknown');
-  const refreshed=f.api('runner/poll',{agentRuntime:'go',agentVersion:'2.0.87',trivyEvidence:true,inventory},linux);
+  const refreshed=f.api('runner/poll',{agentRuntime:'go',agentVersion:'2.2.0',trivyEvidence:true,inventory},linux);
   assert.equal(refreshed.inventoryAccepted,true);
   assert.equal(refreshed.trivyDue,true);
   assert.ok(f.api('runner/poll',{trivy:{action:'claim'}},linux).id);
@@ -924,9 +816,9 @@ test('an unconfirmed job queues a fresh status scan and cannot be released on st
   data.hosts.push({id:'linux',name:'Lab Linux',os:'Linux',site:'QA',group:'QA',env:'Test'});
   f.db.prepare('UPDATE rollout_workspace SET payload=?').run(JSON.stringify(data));
   const linux=f.register('linux','linux'),inventory={system:{},updateState:'ok',repoState:'ok',updates:[],repos:[]};
-  f.api('runner/poll',{agentRuntime:'go',agentVersion:'2.0.87',inventory},linux);
+  f.api('runner/poll',{agentRuntime:'go',agentVersion:'2.2.0',inventory},linux);
   f.plan('linux',['linux']);f.advance(minute);
-  const job=f.api('runner/poll',{agentRuntime:'go',agentVersion:'2.0.87',reserveJob:true},linux).job;
+  const job=f.api('runner/poll',{agentRuntime:'go',agentVersion:'2.2.0',reserveJob:true},linux).job;
   f.api('runner/poll',{claim:{id:job.id,reservation:job.reservation}},linux);
   f.api('runner/report',{id:job.id,state:'unknown',message:'Agent restarted during installation.'},linux);
   assert.ok(f.db.prepare('SELECT scan_requested FROM runner_inventory WHERE host=? AND channel=?').get('linux','linux').scan_requested);
@@ -936,7 +828,7 @@ test('an unconfirmed job queues a fresh status scan and cannot be released on st
   assert.equal(status.nextAction,'Wait for agent contact');
 
   f.advance(minute);
-  f.api('runner/poll',{agentRuntime:'go',agentVersion:'2.0.87',inventory},linux);
+  f.api('runner/poll',{agentRuntime:'go',agentVersion:'2.2.0',inventory},linux);
   const refreshed=f.api('schedule/rollout').statuses.find(row=>row.host==='linux');
   assert.equal(refreshed.state,'Verification pending');
   assert.equal(refreshed.nextAction,'Review inventory and confirm the host is idle before release');
@@ -1175,9 +1067,9 @@ test('Windows Update agent can submit central evidence for a manually queued Win
 test('a Windows readiness probe cannot claim maintenance or publish a new agent version', t=>{
   const f=setup(t,{agentRelease:'2.0.101'});
   const token=f.register('one','windows-update');
-  const request={windowsRuntimeProbe:true,agentVersion:'2.0.101',reserveJob:true};
+  const request={windowsRuntimeProbe:true,agentVersion:'2.2.0',reserveJob:true};
   const probe=(secure,credential=token)=>f.schedule.api('/api/runner/poll','POST',request,'Bearer '+credential,
-    new URLSearchParams(),'',secure);
+    new URLSearchParams(),f.devices.get(credential),secure);
   f.plan('reboot');
   f.advance(minute);
   assert.throws(()=>probe(false),/over HTTPS/);
@@ -1186,44 +1078,6 @@ test('a Windows readiness probe cannot claim maintenance or publish a new agent 
   const runner=f.db.prepare('SELECT agent_version FROM schedule_runner WHERE host=?').get('one');
   assert.notEqual(runner.agent_version,'2.0.101');
   assert.equal(f.poll(token).action,'reboot');
-});
-
-test('2.0.98 Windows Update and WinGet agents are offered the queued 2.0.101 runtime over HTTPS',t=>{
-  const f=setup(t,{agentRelease:'2.0.101'});
-  for (const channel of ['windows-update','winget']) {
-    const token=f.register('one',channel);
-    const poll=(body,secure=true)=>f.schedule.api('/api/runner/poll','POST',
-      {agentVersion:'2.0.98',...body},'Bearer '+token,new URLSearchParams(),'',secure);
-    poll({reserveJob:true});
-    const agents=f.api('schedule/agents');
-    assert.equal(agents.agentRelease,'2.0.101');
-    assert.equal(agents.runners.find(r=>r.channel===channel).update_available,true);
-    f.api('schedule/agent-update',{host:'one',channel});
-    assert.equal(poll({checkAgentUpdate:true},false).update,null);
-    assert.equal(poll({reserveJob:true}).agentUpdateAvailable,true);
-    const {update}=poll({checkAgentUpdate:true});
-    assert.equal(update.channel,channel);
-    assert.equal(update.version,'2.0.101');
-    assert.ok(update.files['Runner.ps1']);
-    assert.ok(Buffer.byteLength(JSON.stringify({update})) < 2000000);
-  }
-});
-
-test('a queued journal recovery update preserves an unknown job and refuses a running job', t=>{
-  const f=setup(t,{agentRelease:'2.0.109',autoUpdate:true}), token=f.register('one','windows-update');
-  const check=(journalRecovery,secure=true)=>f.schedule.api('/api/runner/poll','POST',
-    {agentVersion:'2.0.106',checkAgentUpdate:true,journalRecovery},'Bearer '+token,new URLSearchParams(),'',secure);
-  check(false);
-  f.plan('reboot'); f.advance(minute);
-  const job=f.poll(token);
-  assert.equal(f.claim(token,job),true);
-  f.api('schedule/agent-update',{host:'one',channel:'windows-update'});
-  assert.equal(check(true).update,null);
-  f.api('runner/report',{id:job.id,state:'unknown',message:'Interrupted'},token);
-  assert.equal(check(false).update,null);
-  assert.equal(check(true,false).update,null);
-  assert.equal(check(true).update.version,'2.0.109');
-  assert.equal(f.results(job.id)[0].state,'unknown');
 });
 
 test('Windows inventory endpoints omit obsolete vulnerability findings',t=>{
@@ -1472,36 +1326,6 @@ test('schedule host scope filters run membership and result rows by ID',t=>{
   assert.deepEqual(detail.rows.map(r=>r.host),['one']);
 });
 
-test('Ubuntu bootstrap, queued legacy upgrade and Go migration use the advertised version',t=>{
-  const release=JSON.parse(readFileSync(new URL('../package.json',import.meta.url))).version;
-  const embedded=bundle=>Buffer.from(bundle.files['patchplan-runner.py'],'base64').toString().match(/^AGENT_VERSION = "([^"]+)"$/m)?.[1];
-  for(const v of [release,'3.1.72']){
-    assert.equal(embedded(agentBundle('linux',v)),v);
-    assert.equal(embedded(agentRuntime('linux',v)),v);
-  }
-  const f=setup(t,{agentRelease:release,goRuntimeBundle:(architecture,version)=>({version,architecture,runtime:'go'})});
-  f.db.prepare('UPDATE rollout_workspace SET payload=? WHERE id=1').run(JSON.stringify({hosts:[{id:'one',name:'one',os:'Linux',site:'QA',group:'QA',env:'Test'}]}));
-  const token=f.register('one','linux');
-  const status=()=>f.api('schedule/agents').runners[0];
-  const poll=(body,secure=true)=>f.schedule.api('/api/runner/poll','POST',body,'Bearer '+token,new URLSearchParams(),'',secure);
-  assert.equal(status().migration_available,false);
-  assert.equal(f.api('schedule/agent-update',{all:true}).queued,0);
-  const old={agentRuntime:'python',agentVersion:'2.0.98',agentMigrationBridge:true,architecture:'amd64',reserveJob:true};
-  poll({...old,inventory:{system:{},updateState:'ok',repoState:'ok',updates:[],repos:[]}});
-  f.api('schedule/agent-update',{host:'one',channel:'linux'});
-  assert.equal(poll(old,false).agentUpdateAvailable,undefined);
-  const offered=poll(old);
-  assert.equal(offered.agentUpdateAvailable,true);
-  assert.equal(offered.goMigration,undefined);
-  const update=poll({agentVersion:old.agentVersion,checkAgentUpdate:true}).update;
-  const next=poll({...old,agentVersion:embedded(update)});
-  assert.equal(next.agentUpdateAvailable,undefined);
-  assert.equal(next.goMigration.version,release);
-  poll({agentVersion:release,agentRuntime:'go',architecture:'amd64',checkAgentUpdate:true});
-  assert.equal(status().update_requested,null);
-  assert.equal(status().migration_available,false);
-});
-
 test('regular Windows Update inventories refresh machine applications without WinGet or integrations',t=>{
   const f=setup(t,{centralTrivy:true}), token=f.register('one','windows-update');
   const inventory={system:{os:'Windows 11 Pro'},updateState:'ok',repoState:'ok',updates:[],repos:[],
@@ -1537,7 +1361,7 @@ import {windowsInventory} from '../windows-central.mjs';
 import {project} from '../integration-export.mjs';
 import {sbom} from '../integrations/sbom.mjs';
 
-test('Home accepts mixed proxy CIDRs only for the immediate peer',()=>{
+test('Proxy handling accepts mixed proxy CIDRs only for the immediate peer',()=>{
   const proxy=downloadProxyContext('10.42.8.0/28, 192.0.2.9,2001:db8:42::/64');
   for(const ip of ['10.42.8.0','::ffff:10.42.8.15','192.0.2.9','2001:db8:42::abcd'])
     assert.equal(proxy(ip,'192.0.2.1','https').source,'192.0.2.1');
@@ -1547,4 +1371,122 @@ test('Home accepts mixed proxy CIDRs only for the immediate peer',()=>{
   assert.equal(downloadProxyContext('::/1')('::ffff:10.42.8.1','192.0.2.1','https').error,'proxy_not_trusted');
   for(const value of ['0.0.0.0/0','::/0','::/129','10.0.0.0/33','10.0.0.1/','10.0.0.1/8/1','::ffff:192.0.2.1/120','bad/8'])
     assert.throws(()=>downloadProxyContext(value),/TRUSTED_PROXIES/);
+});
+
+test('permissions are HTTPS-only, scoped to the credential, role and channel, and expire independently',t=>{
+ const f=setup(t), token=f.register('one','windows-update'), other=f.register('one','winget');
+ const values={account:'SYSTEM',patch:true,bulk:false,reboot:false,update:true,remove:false,tuf:true};
+ const send=(permissions,secure=true,key=token)=>f.schedule.api('/api/runner/poll','POST',{agentVersion:'2.2.0',reserveJob:true,permissions},'Bearer '+key,new URLSearchParams(),f.devices.get(key),secure);
+ const rows=(role='viewer')=>f.schedule.api('/api/schedule/agents','GET',{},null,new URLSearchParams(),'',true,{id:'tester',role}).runners;
+ const status=(role)=>rows(role).find(r=>r.channel==='windows-update').permissions;
+ send(values,false);assert.equal(status().state,'unknown');
+ send(values);assert.deepEqual(status().values,values);assert.equal(status().canSchedule,false);
+ assert.equal(status('admin').admin,true);assert.equal(status('operator').canSchedule,true);
+ assert.equal(rows().find(r=>r.channel==='winget').permissions.state,'unknown');
+ assert.equal(JSON.stringify(rows()).includes(token),false);
+ send({...values,patch:'true'});assert.equal(status().state,'unknown');
+ send({...values,extra:'ignored'});assert.equal(status().state,'unknown');
+ send(values);f.advance(301000);assert.equal(status().state,'stale');assert.equal(status().values,undefined);
+ send(values);f.register('one','windows-update');assert.equal(status().state,'unknown');
+ assert.throws(()=>send(values));assert.throws(()=>send(values,true,'0'.repeat(64)));
+});
+
+test('permission baseline is external, channel-specific and independent of submitted policy or role',t=>{
+ const dir=mkdtempSync(join(tmpdir(),'permission-test-')),path=join(dir,'policy.json');
+ const previous=process.env.PATCHPLAN_PERMISSION_BASELINE_FILE;
+ try{
+  const expected={account:'SYSTEM',patch:true,bulk:false,reboot:false,update:true,remove:false,tuf:true};
+  writeFileSync(path,JSON.stringify({'windows-update':expected}));
+  process.env.PATCHPLAN_PERMISSION_BASELINE_FILE=path;
+  const f=setup(t), token=f.register('one','windows-update');
+  const send=permissions=>f.schedule.api('/api/runner/poll','POST',{agentVersion:'2.2.0',reserveJob:true,permissions,expected:permissions,role:'admin',host:'two',channel:'winget'},'Bearer '+token,new URLSearchParams(),f.devices.get(token),true);
+  const state=()=>f.api('schedule/agents').runners[0].permissions;
+  send(expected);assert.equal(state().state,'match');
+  send({...expected,remove:true});assert.equal(state().state,'review');assert.deepEqual(state().differences,['remove']);
+  assert.equal(state().expected.remove,false);assert.equal(state().admin,false);
+  const restarted=scheduler(f.db,f.time);
+  assert.equal(restarted.api('/api/schedule/agents','GET',{},null,new URLSearchParams()).runners[0].permissions.state,'unknown');
+  writeFileSync(path,'{"linux":{"patch":true}}');assert.throws(()=>setup(t),/Invalid permission baseline/);
+ }finally{
+  if(previous===undefined)delete process.env.PATCHPLAN_PERMISSION_BASELINE_FILE;else process.env.PATCHPLAN_PERMISSION_BASELINE_FILE=previous;
+  rmSync(dir,{recursive:true,force:true});
+ }
+});
+
+test('local check accepts only admin hints, never server-selected inputs',t=>{
+ const f=setup(t), channel='windows-update',token=f.register('one',channel);
+ const post=(body,role='admin')=>f.schedule.api('/api/schedule/agent-check','POST',body,null,new URLSearchParams(),'',true,{role});
+ const body={host:'one',channel};
+ assert.throws(()=>post(body));
+ const poll=()=>f.api('runner/poll',{agentVersion:'2.2.1',localReleaseCheck:true,reserveJob:true},token);
+ poll();
+ assert.throws(()=>post(body,'operator'));
+ for(const key of ['url','route','args','version','command','key'])assert.throws(()=>post({...body,[key]:'test'}));
+ assert.equal(post(body).requested,true);
+ f.inventory(token);
+ assert.equal(poll().checkLocalRelease,true);
+ assert.equal(poll().checkLocalRelease,undefined);
+});
+
+test('a delayed local check expires without delivering an instruction',t=>{
+ const f=setup(t), channel='windows-update',token=f.register('one',channel);
+ const poll=()=>f.api('runner/poll',{agentVersion:'2.2.1',localReleaseCheck:true,reserveJob:true},token);
+ poll();
+ const request=()=>f.schedule.api('/api/schedule/agent-check','POST',{host:'one',channel},null,new URLSearchParams(),'',true,{role:'admin'});
+ request();
+ assert.equal(poll().checkLocalRelease,undefined);
+ f.advance(1441*minute);
+ f.inventory(token);
+ assert.equal(poll().checkLocalRelease,undefined);
+ f.api('runner/poll',{agentVersion:'2.2.1',localReleaseCheck:false,reserveJob:true},token);
+ assert.throws(request);
+});
+
+test('fresh inventory-only permission rejects maintenance; stale reports do not become local authority',t=>{
+ const f=setup(t), token=f.register('one','windows-update');
+ const send=()=>f.schedule.api('/api/runner/poll','POST',{agentVersion:'3.0.0',reserveJob:true,agentProfile:'inventory',guardStatus:'LOCAL_POLICY_DENIED',permissions:{account:'SYSTEM',patch:false,bulk:false,reboot:false,update:true,remove:false,tuf:true}},'Bearer '+token,new URLSearchParams(),f.devices.get(token),true);
+ send();
+ assert.throws(()=>f.plan('reboot'),/policy|permission|allowed|LOCAL_POLICY_DENIED/i);
+ f.advance(301000);
+ assert.ok(f.plan('reboot'));
+ send(); f.advance(minute);assert.equal(send().job,null);
+});
+
+test('rotation is blocked while work is running; revocation marks work unconfirmed',t=>{
+ const f=setup(t), token=f.register('one','windows-update');
+ f.plan('reboot');f.advance(minute);const job=f.poll(token);
+ assert.equal(f.claim(token,job),true);
+ const code=f.api('schedule/runner',{host:'one',channel:'windows-update'}).token;
+ assert.throws(()=>f.api('runner/enroll',{channel:'windows-update'},code),/running or unconfirmed/);
+ f.api('schedule/runner',{host:'one',channel:'windows-update',revoke:true});
+ assert.equal(f.results(job.id)[0].state,'unknown');
+ assert.throws(()=>f.poll(token),/credentials/);
+ assert.throws(()=>f.api('runner/enroll',{channel:'windows-update'},code),/expired|used/);
+});
+
+test('new host with same name after confirmed local removal receives only new credentials',t=>{
+ const f=setup(t), old=f.register('one','windows-update');
+ f.api('schedule/host-removal',{host:'one',confirmed:true});
+ f.api('schedule/host-removal',{host:'one',action:'confirm-local-removal',channel:'windows-update',confirmed:true});
+ const row=f.db.prepare('SELECT revision,payload FROM rollout_workspace WHERE id=1').get();
+ const workspace=JSON.parse(row.payload);
+ workspace.hosts.push({id:'new-one',name:'one',os:'Windows',site:'QA',group:'QA',env:'Test'});
+ f.db.prepare('UPDATE rollout_workspace SET revision=?,payload=? WHERE id=1').run(row.revision+1,JSON.stringify(workspace));
+ const token=f.register('new-one','windows-update');
+ assert.notEqual(old,token);assert.throws(()=>f.poll(old),/credentials/);
+ assert.equal(f.db.prepare('SELECT count(*) n FROM schedule_runner WHERE host=?').get('one').n,0);
+ assert.equal(f.api('schedule/agents').runners.find(r=>r.host==='new-one').host,'new-one');
+});
+test('Enrollment and polling reject credentials without the bound device',t=>{
+ const f=setup(t),fp='a'.repeat(64),channel='winget';
+ const code=f.api('schedule/runner',{host:'one',channel,fingerprint:fp}).token;
+ const post=(path,token,cert)=>f.schedule.api('/api/runner/'+path,'POST',{channel},'Bearer '+token,new URLSearchParams(),cert,true);
+ assert.match(code,/^enroll-[a-f0-9]{64}$/);
+ assert.throws(()=>post('enroll',code,''),{status:401});
+ assert.throws(()=>post('enroll',code.replace('enroll-','home-'),fp),{status:401});
+ const {token}=post('enroll',code,fp);
+ assert.throws(()=>post('enroll',code,fp),{status:401});
+ assert.throws(()=>post('poll',token,''),{status:401});
+ f.db.exec('DELETE FROM agent_identity');
+ assert.throws(()=>post('poll',token,fp),{status:401});
 });

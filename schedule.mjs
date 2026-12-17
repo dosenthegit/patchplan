@@ -1,4 +1,4 @@
-import {operations as createOps} from './operations.mjs';
+import {windowOpen,operations as createOps} from './operations.mjs';
 import {packageInventory} from './package-inventory.mjs';
 import { timeZone } from './timezone.mjs';
 import { vulnerabilities } from './vulnerabilities.mjs';
@@ -19,6 +19,25 @@ export class InputError extends Error {
   constructor(message, status = 400) { super(message); this.status = status; }
 }
 const requireValue = (ok, message) => { if (!ok) throw new InputError(message); };
+// Finite allowlist: never display arbitrary Guard output, package output or tokens as a diagnostic code.
+const localResultMessages=Object.freeze({
+  LOCAL_POLICY_DENIED:'Remote maintenance is blocked by local profile or transport policy.',
+  PATCH_NOT_ALLOWED:'Targeted patching is not allowed by local policy.',
+  BULK_PATCH_NOT_ALLOWED:'Installing all patches is not allowed by local policy.',
+  REBOOT_NOT_ALLOWED:'Restart is not allowed by local policy.',
+  GUARD_NOT_INSTALLED:'The independently provisioned Guard is missing.',
+  GUARD_POLICY_INVALID:'Guard policy is missing, invalid or not protected.',
+  GUARD_PROFILE_MISMATCH:'The local agent and Guard profiles do not match.',
+  INTEGRITY_CHECK_FAILED:'Guard rejected the installed release integrity.',
+  OUTSIDE_MAINTENANCE_WINDOW:'The local UTC maintenance window is closed.',
+  START_WINDOW_EXPIRED:'The job start window expired or is outside the permitted horizon.',
+  APPROVAL_REQUIRED:'A valid independent job approval is required.',
+  GUARD_REPLAY_OR_RATE_LIMIT:'Guard could not consume the job authorization (replay, rate limit or protected state).',
+  GUARD_DENIED:'Guard denied the operation. Inspect protected host logs.',
+  PACKAGE_MANAGER_FAILED:'The local package operation failed. Inspect protected host logs.',
+  LOCAL_OPERATION_FAILED:'The local operation failed. Inspect protected host logs.',
+  RESTART_FAILED:'The local restart request failed. Inspect protected host logs.'
+});
 const text = (value, limit) => typeof value === 'string' ? value.trim().slice(0, limit) : '';
 export const wallTime = t => civilTime.format(new Date(t)).replace(' ', 'T');
 
@@ -51,10 +70,54 @@ function packageSelection(action, input) {
   return selected;
 }
 
-export function scheduler(db, clock = Date.now, {enterprise = false, agentRelease, autoUpdate = false, runtimeBundle, goRuntimeBundle, windowsRuntimeArtifact, signing, centralTrivy = false} = {}) {
+export function scheduler(db, clock = Date.now, {agentRelease, signing, centralTrivy = false, serverPolicy=null} = {}) {
   db.exec('PRAGMA foreign_keys=ON;');
   db.exec(readFileSync(new URL('./drizzle/0001_scheduler.sql', import.meta.url), 'utf8'));
   const query = sql => db.prepare(sql);
+  // Advisory self-report only: fresh negative reports can prevent impossible schedules.
+  // Positive reports never authorize a job or replace local Guard.
+  const permissionCache=new Map();
+  const flags=['patch','bulk','reboot','remove','update','tuf'];
+  const expected=process.env.PATCHPLAN_PERMISSION_BASELINE_FILE ?
+    JSON.parse(readFileSync(process.env.PATCHPLAN_PERMISSION_BASELINE_FILE,'utf8')) : {};
+  function validPermissions(channel,p){
+    return p && typeof p==='object' && !Array.isArray(p) && Object.keys(p).length===7 &&
+      flags.every(k=>typeof p[k]==='boolean') && (!p.bulk||p.patch) &&
+      (channel==='linux'?p.account==='root':channel==='windows-update'?p.account==='SYSTEM':
+        channel==='winget'&&['SYSTEM','user'].includes(p.account)&&!p.reboot);
+  }
+  if(!expected||typeof expected!=='object'||Array.isArray(expected)||Object.entries(expected).some(([ch,p])=>!validPermissions(ch,p)))
+    throw Error('Invalid permission baseline. Check channel, account and all six boolean fields.');
+  const permissionKey=r=>JSON.stringify([r.host,r.channel]);
+  function rememberPermissions(r,body,secure,now,token){
+    const key=permissionKey(r),p=body.permissions;
+    permissionCache.delete(key);
+    if(!secure||!validPermissions(r.channel,p))return;
+    if(permissionCache.size>=50000)permissionCache.delete(permissionCache.keys().next().value);
+    permissionCache.set(key,{at:now,version:body.agentVersion,credential:digest(token),profile:['inventory','managed','restricted'].includes(body.guardProfile)?body.guardProfile:'unknown',agentProfile:['inventory','managed','restricted'].includes(body.agentProfile)?body.agentProfile:'unknown',guardStatus:typeof body.guardStatus==='string'&&Object.hasOwn(localResultMessages,body.guardStatus)?body.guardStatus:null,values:{...p}});
+  }
+  function permissionSnapshot(row,now,principal,credential){
+    const report=permissionCache.get(permissionKey(row));
+    const canSchedule=principal?.role==='admin'||principal?.permittedHosts?.has(row.host)===true;
+    const base={canSchedule,admin:principal?.role==='admin',tufRequired:!!signing?.tufRequired?.(row.host),expected:expected[row.channel]??null};
+    if(!report||!credential||!report.credential.equals(credential)||row.agent_version!==report.version||row.last_seen==null)return {...base,state:'unknown'};
+    if(now<report.at||now-report.at>5*minute)return {...base,state:'stale',at:report.at};
+    const values=report.values;
+    const differences=base.expected?Object.keys(values).filter(k=>base.expected[k]!==values[k]):[];
+    return {...base,profile:report.profile,agentProfile:report.agentProfile,guardStatus:report.guardStatus,values,at:report.at,differences,state:differences.length||base.tufRequired&&!values.tuf?'review':base.expected?'match':'reported'};
+  }
+  function deniedPermission(host,channel,action,packages,now){
+    if(!patchChannels.includes(action)&&action!=='reboot')return null;
+    const row=query('SELECT host,channel,token_hash,agent_version,last_seen FROM schedule_runner WHERE host=? AND channel=?').get(host,channel);
+    if(!row)return null;
+    const snapshot=permissionSnapshot(row,now,null,row.token_hash),p=snapshot.values;
+    if(!p)return null; // Offline planning remains possible; host always enforces the real policy.
+    if(snapshot.guardStatus&&(action==='reboot'?!p.reboot:!p.patch))return snapshot.guardStatus;
+    if(action==='reboot')return p.reboot?null:'REBOOT_NOT_ALLOWED';
+    if(!p.patch)return 'PATCH_NOT_ALLOWED';
+    if(!packages.length&&!p.bulk)return 'BULK_PATCH_NOT_ALLOWED';
+    return null;
+  }
   function transaction(work) {
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -92,7 +155,9 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
 
   function workspace() {
     const row = query('SELECT payload FROM rollout_workspace WHERE id = 1').get();
-    return row ? JSON.parse(row.payload) : {hosts:[]};
+    const value=row ? JSON.parse(row.payload) : {hosts:[]};
+    if(serverPolicy)value.threshold=serverPolicy.contactThreshold;
+    return value;
   }
   function contactThreshold(data) {
     const hours = Number(data.threshold);
@@ -152,12 +217,14 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
     const columns = new Set(query('PRAGMA table_info(schedule_runner)').all().map(row=>row.name));
     if (!columns.has('agent_version')) db.exec('ALTER TABLE schedule_runner ADD COLUMN agent_version TEXT');
     if (!columns.has('update_requested')) db.exec('ALTER TABLE schedule_runner ADD COLUMN update_requested INTEGER');
+    if (!columns.has('local_controller')) db.exec('ALTER TABLE schedule_runner ADD COLUMN local_controller INTEGER NOT NULL DEFAULT 0');
+    if (!columns.has('release_check')) db.exec('ALTER TABLE schedule_runner ADD COLUMN release_check INTEGER');
     if (!columns.has('agent_runtime')) db.exec("ALTER TABLE schedule_runner ADD COLUMN agent_runtime TEXT NOT NULL DEFAULT 'legacy'");
     query(`UPDATE schedule_runner SET agent_runtime=CASE WHEN channel='linux' THEN 'python' ELSE 'powershell' END
       WHERE agent_runtime='legacy'`).run();
   });
-  const registeredRunners=`SELECT r.host,r.channel,r.last_seen,r.agent_version,r.update_requested,r.agent_runtime FROM schedule_runner r
-    WHERE EXISTS(SELECT 1 FROM agent_identity i WHERE i.host=r.host AND i.channel=r.channel)=${Number(enterprise)}`;
+  const registeredRunners=`SELECT r.host,r.channel,r.last_seen,r.agent_version,r.update_requested,r.release_check,r.local_controller,r.agent_runtime FROM schedule_runner r
+    WHERE EXISTS(SELECT 1 FROM agent_identity i WHERE i.host=r.host AND i.channel=r.channel)=1`;
   db.exec(readFileSync(new URL('./drizzle/0009_host_boot.sql',import.meta.url),'utf8'));
   db.exec(`INSERT INTO host_boot(host,boot)
     SELECT i.host,MAX(json_extract(i.payload,'$.system.boot'))
@@ -174,7 +241,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
   const inventory = inventories(db,hosts,clock,registeredRunners,()=>ops.settings().interval);
   const patches = patchManagement(db,registeredRunners,clock);
   const packages = packageInventory(db,clock);
-  const ops=createOps(db,clock,workspace,registeredRunners,InputError);
+  const ops=createOps(db,clock,workspace,registeredRunners,InputError,serverPolicy?.settings);
   let actor;
   const channelFor = (action, host) => action === 'reboot'
     ? (host.os === 'Linux' ? 'linux' : 'windows-update') : action;
@@ -326,6 +393,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
     workspace.hosts=workspace.hosts.filter(host=>host.id!==request.host);
     (workspace.history ??= []).unshift({time:new Date(now).toISOString(),title:forced?'Host force-removed':'Host removed',detail:request.hostname});
     query('UPDATE rollout_workspace SET revision=revision+1,payload=? WHERE id=1').run(JSON.stringify(workspace));
+    for(const channel of ['linux','windows-update','winget'])permissionCache.delete(permissionKey({host:request.host,channel}));
     for (const table of ['ops_expected','ops_change','ops_baseline','schedule_runner','agent_identity','agent_enrollment','runner_inventory','host_boot','trivy_scan','offer_history','host_agent_event']) {
       query('DELETE FROM '+table+' WHERE host=?').run(request.host);
     }
@@ -384,8 +452,8 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
       const channelId=text(body.channel,30);
       const channel=query('SELECT state FROM host_removal_channel WHERE removal_id=? AND channel=?')
         .get(request.id,channelId);
-      requireValue(channel && ['sent','failed','done'].includes(channel.state),
-        'Only a dispatched removal can be confirmed manually.');
+      requireValue(channel && ['waiting','upgrade','sent','failed','done'].includes(channel.state),
+        'Only a pending removal can be confirmed manually.');
       if (request.finished || channel.state==='done') return {finished:request.finished};
       requireValue(!blocking(request.host),'This host has running or unconfirmed maintenance.');
       query("UPDATE host_removal_channel SET state='done',detail='Confirmed by administrator',updated=? WHERE removal_id=? AND channel=?")
@@ -397,30 +465,8 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
   }
 
   function removalPoll(runner, now, body, request) {
-    if (request.finished) return {job:null};
-    const channel=query('SELECT state FROM host_removal_channel WHERE removal_id=? AND channel=?').get(request.id,runner.channel);
-    if (!channel || channel.state==='done') return {job:null};
-    const result=body.removalResult;
-    if (result !== undefined) {
-      requireValue(result?.id===request.id && ['sent','failed'].includes(channel.state) && typeof result.ok==='boolean',
-        'No matching agent removal request.');
-      query('UPDATE host_removal_channel SET state=?,detail=?,updated=? WHERE removal_id=? AND channel=?')
-        .run(result.ok?'done':'failed',result.ok?'':text(result.detail,240),now,request.id,runner.channel);
-      const pending=query("SELECT 1 FROM host_removal_channel WHERE removal_id=? AND state<>'done' LIMIT 1").get(request.id);
-      if (!pending) finalizeRemoval(request,now);
-      return {job:null,accepted:true};
-    }
-    if (body.supportsRemoval !== true) {
-      if (channel.state==='waiting') query("UPDATE host_removal_channel SET state='upgrade',updated=? WHERE removal_id=? AND channel=?")
-        .run(now,request.id,runner.channel);
-      return {job:null};
-    }
-    if (blocking(runner.host)) return {job:null};
-    if (['waiting','upgrade'].includes(channel.state)) {
-      query("UPDATE host_removal_channel SET state='sent',updated=? WHERE removal_id=? AND channel=?")
-        .run(now,request.id,runner.channel);
-    }
-    return {job:null,removal:{id:request.id}};
+    requireValue(body.removalResult===undefined,'Local cleanup requires administrator confirmation.',403);
+    return {job:null};
   }
 
   function removalList() {
@@ -465,6 +511,10 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
     requireValue(action === 'reboot' || targets.every(h => h.os === (['linux','trivy'].includes(action) ? 'Linux' : 'Windows')),
       'The selected hosts do not match the operating system for this action.');
     const snapshot = targets.map(h => ({ id:h.id, name:h.name, channel:channelFor(action,h) }));
+    for(const target of snapshot){
+      const denied=deniedPermission(target.id,target.channel,action,packages,now);
+      if(denied)throw new InputError(target.name+': '+localResultMessages[denied]+' Review Agent status → Permissions.',409);
+    }
     const pilots=body.pilots ?? [];
     requireValue(Array.isArray(pilots) && pilots.every(id=>targets.some(h=>h.id===id)) &&
       (!pilots.length || (patchChannels.includes(action) && pilots.length<targets.length && !body.dynamic)), 'Select pilot hosts within a fixed rollout and leave at least one production host.');
@@ -637,6 +687,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
       query('UPDATE schedule_runner SET last_seen=? WHERE host=? AND channel=?').run(now,runner.host,runner.channel);
       const removal=query('SELECT * FROM host_removal WHERE host=?').get(runner.host);
       if (removal) {
+        body={...body,supportsRemoval:false};
         if (body.claim !== undefined) return {accepted:false};
         return removalPoll(runner,now,body,removal);
       }
@@ -679,7 +730,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
       }
       const inventoryFields = { inventoryDue:inventory.due(runner,now,body), inventoryAccepted, inventoryFailureRecorded };
       if (inventoryAccepted) reviewPilots(now);
-      const candidate=nextJob(runner.host,runner.channel,now);
+      const candidate=runner.migrationOnly?null:nextJob(runner.host,runner.channel,now);
       const patchBlocked=candidate && patchChannels.includes(candidate.action) &&
         (!inventory.patchReady(runner,now) || inventoryFields.inventoryDue && !inventoryAccepted);
       if (!candidate || patchBlocked) {
@@ -691,6 +742,11 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
         return {job:null,...inventoryFields};
       }
       const job={id:candidate.run_id,action:candidate.action,packages:JSON.parse(candidate.packages),deadline:candidate.deadline};
+      const denied=deniedPermission(runner.host,runner.channel,job.action,job.packages,now);
+      if(denied){
+        query("UPDATE schedule_result SET state='action',finished=?,report=? WHERE run_id=? AND host=?").run(now,JSON.stringify({code:denied,message:localResultMessages[denied]}),job.id,runner.host);
+        return {job:null,...inventoryFields};
+      }
       ops.expect(runner,job);
       if (patchChannels.includes(job.action)) {
         const group=hosts().find(h=>h.id===runner.host)?.group ?? '';
@@ -744,10 +800,11 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
     const run = query(`SELECT q.state,q.channel,r.action,q.report FROM schedule_result q JOIN schedule_run r ON r.id=q.run_id
       WHERE q.run_id=? AND q.host=?`).get(text(body.id, 80),runner.host);
     if (!run || run.channel !== runner.channel) throw new InputError('The agent has no such job.',404);
-    const message = text(body.message,6000);
+    const code = typeof body.code==='string' && Object.hasOwn(localResultMessages,body.code) && ['action','failed','unknown'].includes(body.state) ? body.code : null;
+    const message = code ? localResultMessages[code] : text(body.message,6000);
     requireValue(message, 'Provide result details.');
     requireValue(body.state !== 'verified' || run.action === 'reboot', 'Only restart jobs can report a verified restart.');
-    const packageOutput = patchChannels.includes(run.action) && typeof body.packageOutput === 'string'
+    const packageOutput = !code && patchChannels.includes(run.action) && typeof body.packageOutput === 'string'
       ? body.packageOutput
         .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,'')
         .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"']+/gi,'[URL hidden]')
@@ -755,7 +812,7 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
         .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g,'')
         .replace(/\r\n?/g,'\n').trim().slice(-16000)
       : '';
-    const detail = JSON.stringify({message, installed:text(body.installed,16000), reboot:body.reboot === true,
+    const detail = JSON.stringify({message,...(code?{code}:{}), installed:text(body.installed,16000), reboot:body.reboot === true,
       ...(packageOutput ? {packageOutput} : {})});
     const alreadySaved = run.state === body.state && run.report === detail;
     if (!alreadySaved && !['running','unknown'].includes(run.state)) return {ok:true,stale:true};
@@ -803,18 +860,35 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
     return { inventory:hostInventory, plans, runners, runs, serverTime:clock(), contactThresholdHours:contactThreshold(data) };
   }
 
-  function enrollmentEntry(auth, fingerprint, now) {
+  function generation(version){
+    if(typeof version!=='string'||!/^(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})$/.test(version))return 'blocked';
+    const [major,minor,patch]=version.split('.').map(Number);
+    if(major<2||major===2&&minor===0&&patch<158)return 'blocked';
+    return major===2&&minor<2?'migration':'external';
+  }
+  // DNS binding relies on the gateway validating certificates issued by an
+  // enterprise device CA that controls DNS SAN ownership. No CN or wildcard.
+  function dnsName(value){
+    const name=typeof value==='string'?value.trim().toLowerCase().replace(/\.$/,''):'';
+    return name.length<=253&&name.includes('.')&&!/^\d+(?:\.\d+){3}$/.test(name)&&
+      name.split('.').every(part=>/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(part))?name:'';
+  }
+  function enrollmentEntry(auth, fingerprint, now, certificate) {
     const code = /^Bearer enroll-([a-f0-9]{64})$/.exec(auth ?? '')?.[1];
-    if (!enterprise || !code || !fingerprint) return undefined;
-    return query('SELECT * FROM agent_enrollment WHERE token_hash=? AND fingerprint=? AND expires>?')
-      .get(digest(code),fingerprint,now);
+    if (!code || !/^[a-f0-9]{64}$/.test(fingerprint)) return undefined;
+    const entry=query('SELECT * FROM agent_enrollment WHERE token_hash=? AND expires>?').get(digest(code),now);
+    if(!entry)return;
+    if(entry.fingerprint===fingerprint)return entry;
+    if(!serverPolicy?.dnsEnrollment||!entry.fingerprint.startsWith('dns:'))return;
+    const name=entry.fingerprint.slice(4), matches=hosts().filter(h=>dnsName(h.name)===name);
+    if(!name||matches.length!==1||matches[0].id!==entry.host||!certificate||
+      certificate.fingerprint256.replaceAll(':','').toLowerCase()!==fingerprint)return;
+    if(query('SELECT 1 FROM agent_identity WHERE host=? AND channel=? AND fingerprint<>?').get(entry.host,entry.channel,fingerprint))return;
+    if(certificate.checkHost(name,{subject:'never',wildcards:false,partialWildcards:false,multiLabelWildcards:false,singleLabelSubdomains:false}))return entry;
   }
 
   function downloadHost(auth, fingerprint, channel) {
-    const token = /^Bearer ([a-f0-9]{64})$/.exec(auth ?? '')?.[1];
-    const entry = enterprise ? enrollmentEntry(auth,fingerprint,clock()) : token && query(
-      `SELECT host,channel FROM schedule_runner r WHERE token_hash=? AND NOT EXISTS
-        (SELECT 1 FROM agent_identity i WHERE i.host=r.host AND i.channel=r.channel)`).get(digest(token));
+    const entry = enrollmentEntry(auth,fingerprint,clock());
     const host = entry?.channel===channel && hosts().find(h=>h.id===entry.host &&
       (h.os==='Linux' ? channel==='linux' : windows.includes(channel)));
     if (!host || removing(host.id)) throw new InputError('Invalid credentials for the registered host and channel.',401);
@@ -826,79 +900,59 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
     const runner = token && query('SELECT host,channel FROM schedule_runner WHERE token_hash=?').get(digest(token));
     const identity = runner && query('SELECT fingerprint FROM agent_identity WHERE host=? AND channel=?').get(runner.host,runner.channel);
     const host = runner?.channel===channel && hosts().find(item=>item.id===runner.host && item.os==='Linux');
-    if (!host || removing(host.id) || (enterprise && (!fingerprint || identity?.fingerprint!==fingerprint)) || (!enterprise && identity)) {
+    if (!host || removing(host.id) || ((!fingerprint || identity?.fingerprint!==fingerprint))) {
       throw new InputError('Invalid credentials for the registered Linux host.',401);
     }
     return host;
   }
 
-  function enroll(auth, fingerprint, now, channel) {
+  function enroll(auth, fingerprint, now, channel, certificate) {
     return transaction(()=>{
-      const entry=enrollmentEntry(auth,fingerprint,now);
+      const entry=enrollmentEntry(auth,fingerprint,now,certificate);
       if (!entry || entry.channel!==channel || !hosts().some(h=>h.id===entry.host && (h.os==='Linux'?entry.channel==='linux':windows.includes(entry.channel))))
         throw new InputError('Enrollment code expired, was already used, or belongs to a different device.',401);
+      if(removing(entry.host))throw new InputError('Host removal pending.',409);
+      if(blocking(entry.host))throw new InputError('Resolve running or unconfirmed maintenance before enrollment.',409);
+      if(query('SELECT 1 FROM agent_identity WHERE fingerprint=? AND host<>?').get(fingerprint,entry.host))
+        throw new InputError('Certificate already assigned to another host.',409);
       const token=randomBytes(32).toString('hex');
       query('DELETE FROM agent_enrollment WHERE host=? AND channel=?').run(entry.host,entry.channel);
       query(`INSERT INTO agent_identity(host,channel,fingerprint) VALUES(?,?,?)
         ON CONFLICT(host,channel) DO UPDATE SET fingerprint=excluded.fingerprint`).run(entry.host,entry.channel,fingerprint);
       const runtime=entry.channel==='linux'?'python':'powershell';
       query(`INSERT INTO schedule_runner(host,channel,token_hash,last_seen,agent_runtime) VALUES(?,?,?,NULL,?)
-        ON CONFLICT(host,channel) DO UPDATE SET token_hash=excluded.token_hash,last_seen=NULL,agent_version=NULL,update_requested=NULL,agent_runtime=excluded.agent_runtime`).run(entry.host,entry.channel,digest(token),runtime);
+        ON CONFLICT(host,channel) DO UPDATE SET token_hash=excluded.token_hash,last_seen=NULL,agent_version=NULL,release_check=NULL,local_controller=0,update_requested=NULL,agent_runtime=excluded.agent_runtime`).run(entry.host,entry.channel,digest(token),runtime);
       query('DELETE FROM runner_inventory WHERE host=? AND channel=?').run(entry.host,entry.channel);
+      permissionCache.delete(permissionKey(entry));
       return {token,host:entry.host,channel:entry.channel};
     });
   }
 
-  function newerRelease(installed) {
-    const valid = value=>typeof value==='string' && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(value);
-    if (!valid(installed) || !valid(agentRelease)) return false;
-    const versions = [agentRelease,installed].map(value=>value.split('.').map(Number));
-    const difference = versions[0].map((part,index)=>part-versions[1][index]).find(value=>value!==0);
-    return difference>0;
-  }
-
-  function goMigrationAvailable(runner) {
-    return runner.channel==='linux' && runner.agent_runtime==='python' && !!runner.last_seen && !!runner.agent_version &&
-      hosts().some(host=>host.id===runner.host&&host.os==='Linux') && typeof goRuntimeBundle==='function';
-  }
-
-  function api(path,method,body,auth,params,fp,secure,principal){
+  function api(path,method,body,auth,params,fp,secure,principal,certificate){
     if(principal&&method==='POST'){
       ops.authorize(principal,path,body);
       actor=principal.role==='operator'?principal.id:null;
     }
-    try{return dispatch(path,method,body,auth,params,fp,secure);}finally{actor=null;}
+    try{return dispatch(path,method,body,auth,params,fp,secure,principal,certificate);}finally{actor=null;}
   }
-  function dispatch(path, method, body, auth, parameters, fingerprint = '', secure = false) {
+  function dispatch(path, method, body, auth, parameters, fingerprint = '', secure = false, principal, certificate) {
     const now = clock();
-    if (path === '/api/runner/enroll' && method === 'POST') return enroll(auth,fingerprint,now,body.channel);
+    if (path === '/api/runner/enroll' && method === 'POST') return enroll(auth,fingerprint,now,body.channel,certificate);
     if (path === '/api/runner/poll' || path === '/api/runner/report' || path === '/api/runner/go-stage') {
       const token = /^Bearer ([a-f0-9]{64})$/.exec(auth ?? '')?.[1];
-      const runner = token && query('SELECT host,channel,update_requested,agent_runtime FROM schedule_runner WHERE token_hash=?').get(digest(token));
+      const runner = token && query('SELECT host,channel,release_check,update_requested,agent_runtime,agent_version FROM schedule_runner WHERE token_hash=?').get(digest(token));
       const identity=runner && query('SELECT fingerprint FROM agent_identity WHERE host=? AND channel=?').get(runner.host,runner.channel);
-      if (!runner || (!enterprise && identity) || (enterprise && (!fingerprint || identity?.fingerprint!==fingerprint ||
+      if (!runner || ((!fingerprint || identity?.fingerprint!==fingerprint ||
           !hosts().some(h=>h.id===runner.host&&(h.os==='Linux'?runner.channel==='linux':windows.includes(runner.channel)))))) {
         throw new InputError('Invalid agent credentials.',401);
       }
       if (method !== 'POST') throw new InputError('Method not allowed.',405);
-      if (path === '/api/runner/go-stage') {
-        requireValue(secure && runner.channel==='linux' && hosts().some(host=>host.id===runner.host&&host.os==='Linux'),
-          'Go agent staging requires an HTTPS registered Linux host.',403);
-        requireValue(typeof goRuntimeBundle==='function' && typeof body.architecture==='string' &&
-          ['amd64','arm64'].includes(body.architecture) && body.version===agentRelease && /^[a-f0-9]{64}$/.test(body.sha256 ?? ''),
-          'Go agent staging metadata is invalid.');
-        const expected=goRuntimeBundle(body.architecture,agentRelease,runner.host);
-        requireValue(expected?.sha256===body.sha256,'Go agent artifact does not match the published image.',409);
-        return {ok:true};
-      }
-      if (path.endsWith('/poll') && body.windowsRuntimeArtifact!==undefined) {
-        requireValue(secure && windows.includes(runner.channel) &&
-          hosts().some(host=>host.id===runner.host && host.os==='Windows') && !removing(runner.host),
-          'The Windows runtime download requires a registered Windows channel over HTTPS.',403);
-        requireValue(typeof windowsRuntimeArtifact==='function' && /^[a-f0-9]{64}$/.test(body.windowsRuntimeArtifact),
-          'Invalid Windows runtime manifest.');
-        return windowsRuntimeArtifact(body.windowsRuntimeArtifact,runner.host);
-      }
+      if(path.endsWith('/go-stage')||body.windowsRuntimeArtifact!==undefined)throw new InputError('External deployment required.',410);
+      const reported=Object.hasOwn(body,'agentVersion')?body.agentVersion:runner.agent_version;
+      const mode=generation(reported);
+      if(mode==='blocked')throw new InputError('Agent 2.0.158 or later required. Install a verified local release.',426);
+      runner.migrationOnly=mode==='migration';
+      if(runner.migrationOnly && (body.claim || body.trivy || body.removalResult))throw new InputError('Migration only. Upgrade locally.',403);
       if (path.endsWith('/poll') && body.windowsJournalBlocked!==undefined) {
         requireValue(windows.includes(runner.channel) && ['unreadable','conflict'].includes(body.windowsJournalBlocked),
           'Invalid Windows journal status.');
@@ -943,40 +997,25 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
         runner.agent_runtime=body.agentRuntime;
       }
       if (path.endsWith('/poll') && typeof body.agentVersion==='string' && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(body.agentVersion)) {
+        if(body.reserveJob===true||body.checkAgentUpdate===true||Object.hasOwn(body,'permissions'))rememberPermissions(runner,body,secure,now,token);
+        if(body.reserveJob===true)query('UPDATE schedule_runner SET local_controller=? WHERE host=? AND channel=?').run(Number(body.localReleaseCheck===true&&!runner.migrationOnly),runner.host,runner.channel);
         if(body.signingMode)signing?.record(runner.host,runner.channel,body.signingMode);
-        const outdated = newerRelease(body.agentVersion);
-        const keepMigrationRequest=runner.channel==='linux' && runner.agent_runtime==='python' && typeof goRuntimeBundle==='function';
-        query(`UPDATE schedule_runner SET agent_version=?,last_seen=?,
-          update_requested=CASE WHEN ? OR (? AND update_requested IS NOT NULL) THEN update_requested ELSE NULL END WHERE host=? AND channel=?`)
-          .run(body.agentVersion,now,Number(outdated),Number(keepMigrationRequest),runner.host,runner.channel);
-        if (body.checkAgentUpdate===true) {
-          const host = hosts().find(item=>item.id===runner.host);
-          const validChannel = host && (host.os==='Linux' ? runner.channel==='linux' : host.os==='Windows' && windows.includes(runner.channel));
-          // Recovery is explicit and can never replace an agent during a running job.
-          const recovery = body.journalRecovery===true && runner.update_requested!=null &&
-            !query("SELECT 1 FROM schedule_result WHERE host=? AND state='running' LIMIT 1").get(runner.host);
-          const offered = secure && validChannel && outdated && (autoUpdate || runner.update_requested!=null) &&
-            !removing(runner.host) && (!blocking(runner.host) || recovery);
-          if (!offered) return {update:null};
-          if (runner.agent_runtime==='go') {
-            const architecture=body.architecture;
-            requireValue(runner.channel==='linux' && ['amd64','arm64'].includes(architecture) && typeof goRuntimeBundle==='function',
-              'No Go runtime update is available for this host.');
-            return {update:goRuntimeBundle(architecture,agentRelease,runner.host)};
+        if(typeof body.tufReady==="boolean")signing?.recordTuf?.(runner.host,runner.channel,body.tufReady);
+        query('UPDATE schedule_runner SET agent_version=?,last_seen=?,update_requested=NULL WHERE host=? AND channel=?')
+          .run(body.agentVersion,now,runner.host,runner.channel);
+        if(body.agentVersion===agentRelease&&(body.signingMode==='enforced'||body.signingMode==='tuf'&&body.tufReady===true)){
+          const since=signing?.needsScan?.(runner.host,runner.channel);
+          if(since&&!blocking(runner.host)&&!removing(runner.host)){
+            const old=query('SELECT received,scan_requested,scan_attempt,scan_error_at FROM runner_inventory WHERE host=? AND channel=?').get(runner.host,runner.channel);
+            if(!old||old.received<=since&&old.scan_requested==null&&!old.scan_attempt&&!(old.scan_error_at>=since))queueInventory(runner.host,runner.channel,now);
           }
-          return {update:runtimeBundle(runner.channel,agentRelease,runner.host)};
         }
+        if (body.checkAgentUpdate===true) return {update:null};
       }
       if (body.checkAgentUpdate===true) throw new InputError('Invalid agent version.');
       if (path.endsWith('/report')) return report(runner,body,now);
       const reply = poll(runner,now,body);
-      const migrationAllowed=(!signing?.strict(runner.host) || body.signedMigration===true) && secure && body.agentVersion===agentRelease && body.agentMigrationBridge===true && body.agentRuntime==='python' &&
-        runner.channel==='linux' && hosts().some(host=>host.id===runner.host&&host.os==='Linux') &&
-        typeof body.agentVersion==='string' && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(body.agentVersion) &&
-        ['amd64','arm64'].includes(body.architecture) && typeof goRuntimeBundle==='function' &&
-        (autoUpdate || runner.update_requested!=null) && !reply.job && !reply.removal && !reply.inventoryDue &&
-        !removing(runner.host) && !blocking(runner.host);
-      if (migrationAllowed) reply.goMigration=goRuntimeBundle(body.architecture,agentRelease,runner.host);
+      if(runner.migrationOnly)return reply;
       const scanCapability = centralTrivy ? body.trivyEvidence : body.trivyAvailable;
       if ((runner.channel==='linux' || centralTrivy && runner.channel==='windows-update') && typeof scanCapability==='boolean' && !reply.removal && !body.claim) {
         trivy.contact(runner.host,scanCapability,now);
@@ -989,8 +1028,10 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
           if (centralTrivy) reply.trivyMode='central';
         }
       }
-      if (secure && runner.agent_runtime!=='go' && !reply.job && !reply.removal && !body.claim && newerRelease(body.agentVersion)
-          && (autoUpdate || runner.update_requested!=null) && !blocking(runner.host) && !removing(runner.host)) reply.agentUpdateAvailable=true;
+      if(runner.release_check!=null && body.reserveJob===true && body.localReleaseCheck===true && !reply.job && !reply.removal && !reply.inventoryDue && !reply.trivyDue && !maintenanceRunning(runner.host)){
+        if(now-runner.release_check<86400000)reply.checkLocalRelease=true;
+        query('UPDATE schedule_runner SET release_check=NULL WHERE host=? AND channel=? AND release_check=?').run(runner.host,runner.channel,runner.release_check);
+      }
       return reply;
     }
     if (path === '/api/schedule/host-removal' && method === 'POST') {
@@ -1131,36 +1172,31 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
     }
     if (path === '/api/schedule/agents' && method === 'GET') {
       const runners = listRunners();
+      const roleScope={role:principal?.role};
+      if(principal?.role==='operator'){
+        const policy=ops.settings(), teams=new Set(policy.teams.filter(x=>x.user===principal.id).map(x=>x.team));
+        roleScope.permittedHosts=new Set(hosts().filter(h=>!policy.restrict||teams.has(h.team)).map(h=>h.id));
+      }
+      const credentials=new Map(query('SELECT host,channel,token_hash FROM schedule_runner').all().map(r=>[permissionKey(r),r.token_hash]));
       const registrations = new Map(runners.filter(runner=>runner.channel==='linux').map(runner=>[runner.host,runner.last_seen]));
       const excluded = new Set(query('SELECT host FROM host_removal').all().map(row=>row.host));
       const scanners = new Map(trivy.list(hosts(),registrations,excluded,now).map(row=>[row.id,row]));
-      return {agentsAutoUpdate:autoUpdate,agentRelease,runners:runners.map(row=>{
+      return {agentsAutoUpdate:false,agentRelease,runners:runners.map(row=>{
         const scan=row.channel==='linux' ? scanners.get(row.host) : null;
-        return {...row,update_available:newerRelease(row.agent_version),migration_available:goMigrationAvailable(row),
+        return {...row,certificateBound:!!query('SELECT 1 FROM agent_identity WHERE host=? AND channel=?').get(row.host,row.channel),release_check:row.release_check>now-86400000?row.release_check:null,permissions:permissionSnapshot(row,now,roleScope,credentials.get(permissionKey(row))),deployment:row.agent_version?generation(row.agent_version):"pending",update_available:false,migration_available:false,update_requested:null,
           ...(scan ? {trivyStatus:scan?.running?'Scanning':scan?.queued?'Queued':({completed:'Completed',partial:'Partial results',unsupported:'Coverage unverified',failed:'Failed'})[scan?.status] || 'Not scanned',
           trivyAvailable:scan.available, trivyCapabilityStatus:scan.capabilityStatus, trivySeen:scan.lastSeen} : {})};
       })};
     }
-    if (path === '/api/schedule/agent-update' && method === 'POST') {
-      if (body.all===true) return transaction(()=>{
-        const eligibleHosts=new Map(hosts().map(host=>[host.id,host.os]));
-        const removals=new Set(query('SELECT host FROM host_removal').all().map(row=>row.host));
-        const queue=query('UPDATE schedule_runner SET update_requested=? WHERE host=? AND channel=? AND update_requested IS NULL');
-        let queued=0;
-        for (const runner of listRunners()) {
-          const os=eligibleHosts.get(runner.host);
-          const valid=os==='Linux' ? runner.channel==='linux' : os==='Windows' && windows.includes(runner.channel);
-          if (valid && !removals.has(runner.host) && (newerRelease(runner.agent_version)||goMigrationAvailable(runner))) {
-            queued+=Number(queue.run(now,runner.host,runner.channel).changes);
-          }
-        }
-        return {queued};
-      });
-      const row = listRunners().find(item=>item.host===body.host && item.channel===body.channel);
-      requireValue(row && !removing(row.host) && (newerRelease(row.agent_version)||goMigrationAvailable(row)), 'This agent has no supported update available.');
-      query('UPDATE schedule_runner SET update_requested=? WHERE host=? AND channel=?').run(now,row.host,row.channel);
-      return {queued:true};
+    if(path==='/api/schedule/agent-check' && method==='POST'){
+      if(principal?.role!=='admin')throw new InputError('Administrator required.',403);
+      if(!body||Object.keys(body).sort().join(',')!=='channel,host'||typeof body.host!=='string'||!['linux','windows-update'].includes(body.channel))throw new InputError('Only a host and machine channel are accepted.');
+      const row=query(registeredRunners+' AND r.host=? AND r.channel=?').get(body.host,body.channel);
+      if(!row||generation(row.agent_version)!=='external'||!row.local_controller)throw new InputError('A compatible machine agent is required.',409);
+      query('UPDATE schedule_runner SET release_check=? WHERE host=? AND channel=?').run(now,row.host,row.channel);
+      return {requested:true};
     }
+    if(path==='/api/schedule/agent-update' && method==='POST')throw new InputError('Agent releases are deployed externally.',410);
     if (path === '/api/schedule' && method === 'GET') { tick(now); return list(parameters.get('host')); }
     if (path === '/api/schedule/install-all' && method === 'POST') {
       if (Array.isArray(body.channels)) return transaction(()=>{
@@ -1279,30 +1315,36 @@ export function scheduler(db, clock = Date.now, {enterprise = false, agentReleas
           for (const table of ['schedule_runner','agent_identity','agent_enrollment']) {
             query('DELETE FROM '+table+' WHERE host=? AND channel=?').run(host.id,body.channel);
           }
+          query("UPDATE schedule_result SET state='unknown',finished=?,reservation=NULL WHERE host=? AND channel=? AND state='running'").run(now,host.id,body.channel);
+          permissionCache.delete(permissionKey({host:host.id,channel:body.channel}));
         });
         return {ok:true};
       }
       const token = randomBytes(32).toString('hex');
-      if (enterprise) {
-        const fingerprint=typeof body.fingerprint==='string'?body.fingerprint.replace(/[:\s]/g,'').toLowerCase():'';
-        requireValue(/^[a-f0-9]{64}$/.test(fingerprint),'Enter the device certificate SHA-256 fingerprint.');
+      {
+        let fingerprint=typeof body.fingerprint==='string'?body.fingerprint.replace(/[:\s]/g,'').toLowerCase():'';
+        if(body.identity==='registered'){
+          const known=query('SELECT DISTINCT fingerprint FROM agent_identity WHERE host=?').all(host.id);
+          const current=query('SELECT fingerprint FROM agent_identity WHERE host=? AND channel=?').get(host.id,body.channel);
+          requireValue(!fingerprint&&(current||known.length===1),'No unique bound certificate. Select DNS matching or enter the verified fingerprint.');
+          fingerprint=current?.fingerprint||known[0].fingerprint;
+        }else if(body.identity==='dns'){
+          requireValue(!fingerprint&&serverPolicy?.dnsEnrollment===true,'DNS enrollment must be enabled in the deployed server policy.');
+          const name=dnsName(host.name);
+          requireValue(name&&hosts().filter(h=>dnsName(h.name)===name).length===1,'Automatic enrollment requires a unique DNS hostname matching the certificate SAN.');
+          fingerprint='dns:'+name;
+        }else requireValue(body.identity===undefined||body.identity==='fingerprint','Unknown enrollment identity method.');
+        requireValue(fingerprint.startsWith('dns:')&&body.identity==='dns'||/^[a-f0-9]{64}$/.test(fingerprint),'Enter the device certificate SHA-256 fingerprint.');
         const reused=query(`SELECT 1 FROM agent_identity WHERE fingerprint=? AND host<>?
           UNION ALL SELECT 1 FROM agent_enrollment WHERE fingerprint=? AND host<>? AND expires>? LIMIT 1`)
           .get(fingerprint,host.id,fingerprint,host.id,now);
         requireValue(!reused,'This certificate is already assigned to another host.');
-        const expires=now+15*minute;
+        const expires=now+5*minute;
         query(`INSERT INTO agent_enrollment (host,channel,token_hash,fingerprint,expires) VALUES (?,?,?,?,?)
           ON CONFLICT(host,channel) DO UPDATE SET token_hash=excluded.token_hash,fingerprint=excluded.fingerprint,expires=excluded.expires`)
           .run(host.id,body.channel,digest(token),fingerprint,expires);
         return {token:'enroll-'+token,expires};
       }
-      transaction(()=>{
-        query('DELETE FROM agent_identity WHERE host=? AND channel=?').run(host.id,body.channel);
-        const runtime=body.channel==='linux'?'python':'powershell';
-        query(`INSERT INTO schedule_runner (host,channel,token_hash,agent_runtime) VALUES (?,?,?,?)
-          ON CONFLICT(host,channel) DO UPDATE SET token_hash=excluded.token_hash,last_seen=NULL,agent_version=NULL,update_requested=NULL,agent_runtime=excluded.agent_runtime`).run(host.id,body.channel,digest(token),runtime);
-      });
-      return {token};
     }
     throw new InputError('Page not found.',404);
   }

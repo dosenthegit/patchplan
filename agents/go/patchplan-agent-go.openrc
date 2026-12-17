@@ -11,3 +11,10 @@ umask="0077"
 depend() {
     need net
 }
+
+start_pre() {
+    if [ -f /etc/patchplan-agent/native.json ] && [ -x /usr/local/sbin/patchplan-agent ]; then
+        /usr/local/sbin/patchplan-agent startup || ewarn "Local activation deferred"
+    fi
+    return 0
+}

@@ -34,13 +34,12 @@ function Invoke-PatchplanRequest {
         [string]$Token,
         [ValidateSet('SystemDefault','Tls12','Tls13')][string]$TlsPolicy = 'SystemDefault',
         [string]$CertPath,
-        [switch]$AllowHttp,
         [switch]$UseDotNet
     )
 
     if (-not $Server.IsAbsoluteUri -or $Server.AbsolutePath -ne '/' -or $Server.Query -or
         $Server.Fragment -or $Server.UserInfo -or
-        ($Server.Scheme -ne 'https' -and -not ($Server.Scheme -eq 'http' -and $AllowHttp))) {
+        $Server.Scheme -ne 'https' -or !$CertPath) {
         throw 'Invalid Patchplan server origin.'
     }
     if ($Token -cnotmatch '^(enroll-)?[a-f0-9]{64}$') { throw 'Invalid agent credential.' }

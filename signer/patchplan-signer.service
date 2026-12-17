@@ -1,0 +1,23 @@
+[Unit]
+Description=Patchplan signing worker
+After=network-online.target
+Wants=network-online.target
+[Service]
+User=patchplan-signer
+Group=patchplan-signer
+EnvironmentFile=/etc/patchplan-signer/environment
+WorkingDirectory=/opt/patchplan
+ExecStart=/usr/local/bin/patchplan-signer -config /etc/patchplan-signer/config.json
+Restart=on-failure
+RestartSec=30
+UMask=0077
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+[Install]
+WantedBy=multi-user.target

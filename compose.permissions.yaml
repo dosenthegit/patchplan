@@ -1,0 +1,11 @@
+services:
+  workspace:
+    environment:
+      PATCHPLAN_PERMISSION_BASELINE_FILE: /run/patchplan/permissions.json
+    volumes:
+      - type: bind
+        source: ${PATCHPLAN_PERMISSION_BASELINE:?Set the absolute path to the approved permissions JSON file}
+        target: /run/patchplan/permissions.json
+        read_only: true
+        bind:
+          create_host_path: false

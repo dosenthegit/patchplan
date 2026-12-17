@@ -16,7 +16,7 @@ COPY agents/go/go.mod ./go.mod
 COPY agents/go/main.go ./main.go
 COPY agents/go/main_test.go ./main_test.go
 COPY agents/windows/go/ ./windows/
-RUN patchplan_version="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' package.json)" \
+RUN patchplan_version="$(sed -n 's/.*"agentVersion"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' package.json)" \
     && test -n "$patchplan_version" \
     && mkdir -p /out \
     && go test ./... \
@@ -40,14 +40,16 @@ COPY --from=build /app/dist/server/index.js dist/server/index.js
 COPY --from=go-agent /out/ /app/agents/go/build/
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 COPY integrations/sbom.mjs ./integrations/sbom.mjs
-COPY signing.mjs integration-export.mjs operations.mjs backup.mjs timezone.mjs server.mjs schedule.mjs vulnerabilities.mjs trivy-central.mjs windows-central.mjs inventory.mjs patch-management.mjs package-inventory.mjs reports.mjs report-pdf.mjs demo.mjs security.mjs agent-download.mjs home-login.mjs ./
+COPY healthcheck.mjs tuf-repository.mjs release-waves.mjs release-control.mjs signing.mjs signing-boundary.mjs integration-export.mjs operations.mjs backup.mjs timezone.mjs server-lock.mjs server.mjs schedule.mjs vulnerabilities.mjs trivy-central.mjs windows-central.mjs inventory.mjs patch-management.mjs package-inventory.mjs reports.mjs report-pdf.mjs demo.mjs security.mjs agent-download.mjs ./
 COPY agents/ agents/
+COPY scripts/official-release.mjs scripts/export-server-policy.mjs scripts/
 COPY --from=build /app/public/model.js public/model.js
 COPY drizzle/*.sql drizzle/
 RUN install -d -o node -g node -m 0750 /data && install -o node -g node -m 0640 /dev/null /data/.keep
 RUN install -d -o node -g node /exports /feedback
-USER node
+RUN touch /app/.locked-image && chmod -R a-w /app
+USER 1000:1000
 EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD ["node", "-e", "fetch('http://127.0.0.1:3000/healthz',{signal:AbortSignal.timeout(3000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+    CMD ["node", "healthcheck.mjs"]
 CMD ["node", "server.mjs"]

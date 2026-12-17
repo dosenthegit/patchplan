@@ -10,6 +10,8 @@ import (
 )
 
 var idPattern = regexp.MustCompile(`^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$`)
+var kbPattern = regexp.MustCompile(`(?i)^KB[0-9]{4,10}$`)
+var packagePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,149}$`)
 var reservationPattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 type Offer struct {
@@ -25,6 +27,7 @@ type Result struct {
 	ID            string `json:"id"`
 	State         string `json:"state"`
 	Message       string `json:"message"`
+	Code string `json:"code,omitempty"`
 	Installed     string `json:"installed,omitempty"`
 	PackageOutput string `json:"packageOutput,omitempty"`
 	Reboot        bool   `json:"reboot,omitempty"`
@@ -70,7 +73,7 @@ func (e Engine) Run(ctx context.Context, offer *Offer) error {
 		}
 		current = &entry{Offer: *offer, Phase: "claiming"}
 	}
-	if !idPattern.MatchString(current.Offer.ID) ||
+	if !validOffer(current.Offer,e.Channel) || !idPattern.MatchString(current.Offer.ID) ||
 		!reservationPattern.MatchString(current.Offer.Reservation) ||
 		(current.Offer.Action != e.Channel && !(e.Channel == "windows-update" && current.Offer.Action == "reboot")) {
 		return errors.New("invalid or incompatible job in Windows agent journal")
@@ -92,6 +95,15 @@ func (e Engine) Run(ctx context.Context, offer *Offer) error {
 	}
 }
 
+func validOffer(o Offer,channel string)bool{
+ if o.Deadline<=0||len(o.Packages)>50||len(o.Excluded)>2500{return false}
+ if o.Action=="reboot"{return channel=="windows-update"&&len(o.Packages)==0&&len(o.Excluded)==0}
+ if o.Action!=channel||o.Packages==nil{return false}
+ var pattern *regexp.Regexp
+ switch channel{case "windows-update":pattern=kbPattern;case "winget":pattern=packagePattern;default:return false}
+ for _,v:=range append(append([]string{},o.Packages...),o.Excluded...){if !pattern.MatchString(v){return false}}
+ return true
+}
 func (e Engine) claimAndRun(ctx context.Context, current *entry) error {
 	if err := save(e.Journal, current); err != nil {
 		return err
@@ -104,7 +116,7 @@ func (e Engine) claimAndRun(ctx context.Context, current *entry) error {
 		return clear(e.Journal)
 	}
 	if e.Now().UnixMilli() >= current.Offer.Deadline {
-		return e.finish(ctx, current, outcome("action", "The maintenance start window expired."))
+		return e.finish(ctx, current, Result{State:"action",Code:"START_WINDOW_EXPIRED",Message:"The maintenance start window expired."})
 	}
 	if current.Offer.Action == "reboot" {
 		return e.restart(ctx, current)

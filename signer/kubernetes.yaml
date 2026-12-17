@@ -1,0 +1,50 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: patchplan-signer
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: patchplan-signer
+  template:
+    metadata:
+      labels:
+        app: patchplan-signer
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: signer
+          image: registry.example.org/patchplan-signer:2.2.0
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - configMapRef:
+                name: patchplan-signer-env
+          volumeMounts:
+            - {name: config, mountPath: /etc/patchplan-signer, readOnly: true}
+            - {name: credentials, mountPath: /run/identity, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: config
+          configMap:
+            name: patchplan-signer
+        - name: credentials
+          secret:
+            secretName: patchplan-signer-identity
+            defaultMode: 288
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 512Mi

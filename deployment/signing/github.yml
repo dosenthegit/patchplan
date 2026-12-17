@@ -1,0 +1,23 @@
+name: Request agent signing
+on: workflow_dispatch
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  request:
+    environment: signing-requests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - env:
+          PATCHPLAN_URL: ${{ vars.PATCHPLAN_URL }}
+          SIGNING_PROFILE: prod
+        run: |
+          set -euo pipefail
+          umask 077
+          export GATEWAY_JWT_FILE=$(mktemp)
+          trap 'rm -f "$GATEWAY_JWT_FILE"' EXIT
+          curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=patchplan-release" | jq -er .value > "$GATEWAY_JWT_FILE"
+          sh deployment/signing/request.sh linux-amd64 linux-arm64 windows-amd64

@@ -1,3 +1,5 @@
+> **2.2.0 pilot** — [Current deployment rules](../../docs/LOCKED.md) supersede earlier installation instructions below. Runtime downloads, server-triggered upgrades, rollback and remote uninstall are retired. Strict TUF and independent approval are required by the external updater.
+
 # Patchplan Go agent
 
 The Go agent is an **experimental Linux rollout** alongside the Windows PowerShell agents. It uses the existing enrollment token and runner API. Eligible Linux hosts can migrate from the Python agent automatically when agent auto-update is enabled, or after an administrator queues an agent update. Migration is limited to the supported Linux architectures and systemd/OpenRC installations managed under `/usr/local/lib/patchplan-agent`.

@@ -47,7 +47,7 @@ func fixture(t *testing.T, action string) (Engine, *fake, *Offer) {
 		Channel: "windows-update", Now: func() time.Time { return now }}
 	return e, f, &Offer{ID: "12345678-1234-1234-1234-123456789012",
 		Reservation: "0123456789abcdef0123456789abcdef",
-		Action: action, Deadline: now.Add(time.Minute).UnixMilli()}
+		Action: action, Packages: []string{}, Deadline: now.Add(time.Minute).UnixMilli()}
 }
 
 func TestClaimAndResultCanBeRetriedWithoutInstallingTwice(t *testing.T) {
@@ -101,4 +101,17 @@ func TestExpiredStartWindowNeverInstalls(t *testing.T) {
 		len(f.reports) != 1 || f.reports[0].State != "action" {
 		t.Fatalf("expired offer: %v, installs %d, reports %+v", err, f.installs, f.reports)
 	}
+}
+
+
+func TestLocalOfferBoundary(t *testing.T) {
+ e,_,offer:=fixture(t,"windows-update")
+ if !validOffer(*offer,e.Channel){t.Fatal("valid update-all rejected")}
+ for _,invalid:=range []Offer{
+  {Action:"windows-update",Deadline:offer.Deadline},
+  {Action:"windows-update",Packages:[]string{"--force"},Deadline:offer.Deadline},
+  {Action:"execute",Packages:[]string{},Deadline:offer.Deadline},
+  {Action:"winget",Packages:[]string{"Vendor.App"},Deadline:offer.Deadline},
+  {Action:"windows-update",Packages:[]string{"KB1234567"},Excluded:[]string{"https://example.test"},Deadline:offer.Deadline},
+ }{if validOffer(invalid,e.Channel){t.Errorf("unsafe offer accepted: %+v",invalid)}}
 }

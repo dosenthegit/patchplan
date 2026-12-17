@@ -1,0 +1,12 @@
+{
+  "profile": "restricted",
+  "manifestSHA256": "REPLACE_WITH_APPROVED_MANIFEST_SHA256",
+  "device": "REPLACE_WITH_UNIQUE_LOCAL_UUID",
+  "channel": "linux",
+  "startUTC": 60,
+  "endUTC": 180,
+  "allowPatch": true,
+  "allowPatchAll": false,
+  "allowReboot": false,
+  "approvalKey": "REPLACE_WITH_RAW_ED25519_PUBLIC_KEY_BASE64"
+}

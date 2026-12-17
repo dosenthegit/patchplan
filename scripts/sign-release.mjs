@@ -6,16 +6,22 @@ process.env.PATCHPLAN_TIMEZONE ||= "Etc/UTC";
 const {bundle,hashes,digest,targets,check}=await import("../signing.mjs");
 const [action,input,dir,keyPath]=process.argv.slice(2);
 const json=p=>JSON.parse(read(p));
-const version=json(new URL('../package.json',import.meta.url)).version;
+const version=json(new URL('../package.json',import.meta.url)).agentVersion;
 const output=v=>console.log(JSON.stringify(v));
 const layout=target=>{
   const names=target==='windows-amd64'?['Install-Runner.ps1','Inventory.ps1','Runner.ps1','Transport.ps1','patchplan-windows-inventory.exe']:
-    ['patchplan-agent-'+target,'Get-PatchplanAgent.sh','install.sh','patchplan-runner.py','patchplan_inventory.py','patchplan-agent.service','patchplan-agent.timer',
-     ...['service','timer','openrc','rollback.service','rollback.timer','rollback.openrc','rollback.sh','rollback-openrc.sh'].map(s=>'patchplan-agent-go'+(s.startsWith('rollback')?'-':'.')+s)];
+    ['patchplan-agent-'+target,'install.sh','enroll.py','patchplan-agent-go.service','patchplan-agent-go.timer','patchplan-agent-go.openrc'];
   return Object.fromEntries(names.map(k=>[k,null]));
 };
 const allowed=name=>/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,100}$/.test(name);
-if(action==='export'){
+if(action==='attach'){
+  const draft=json(input);
+  const signature=read(dir);
+  if(signature.length!==64)throw Error('Expected raw Ed25519 signature');
+  draft.signature=signature.toString('base64');
+  check(draft,json(keyPath),version,layout);
+  output(draft);
+}else if(action==='export'){
   if(!/^[a-zA-Z0-9_-]{1,48}$/.test(dir||''))throw Error('Provide a profile');
   output({target:input,profile:dir,version,files:bundle(input,version)});
 }else if(action==='policy'){
@@ -43,10 +49,14 @@ if(action==='export'){
     const runner=read(path('Runner.ps1'),'utf8');
     if(!/^\$script:inventoryHash = '[a-f0-9]{64}'/m.test(runner))throw Error('Missing helper binding');
     write(path('Runner.ps1'),runner.replace(/^\$script:inventoryHash = '[a-f0-9]{64}'/m,"$script:inventoryHash = '"+hash+"'"));
-  }else if(action==='sign'){
+  }else if(action==='sign'||action==='prepare'){
     for(const k of Object.keys(files))files[k]=read(path(k)).toString('base64');
     const issued=Math.floor(Date.now()/1000);
     const manifest=JSON.stringify({schema:'patchplan-release-v1',profile,target,version,issued,expires:issued+30*86400,files:hashes(files)});
+    if(action==='prepare'){
+      write(keyPath,manifest,{flag:'wx',mode:0o600});
+      output({manifest,files});process.exit(0);
+    }
     const key=read(keyPath);
     if(createPublicKey(key).asymmetricKeyType!=='ed25519')throw Error('Expected Ed25519 key');
     output({manifest,signature:sign(null,Buffer.from(manifest),key).toString('base64'),files});

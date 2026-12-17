@@ -1,0 +1,13 @@
+{
+  "contactThreshold": 48,
+  "dnsEnrollment": false,
+  "interval": 6,
+  "restrict": false,
+  "teams": [],
+  "windows": [],
+  "days": 30,
+  "securityDays": 7,
+  "alerts": "",
+  "backupHours": 0,
+  "keep": 7
+}

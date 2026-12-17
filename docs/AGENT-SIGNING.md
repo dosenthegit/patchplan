@@ -1,12 +1,16 @@
+> **2.2.0 pilot** — [Current deployment rules](LOCKED.md) supersede earlier installation instructions below. Runtime downloads, server-triggered upgrades, rollback and remote uninstall are retired. Strict TUF and independent approval are required by the external updater.
+
 # Agent signing pilot
 
-Use a test instance and one disposable host per platform. Leave production on Disabled until your installation, upgrade and recovery tests pass. No external signing service, signing key or credentials are bundled. Do not copy a private key into the Patchplan tree, container or API.
+> **2.2.0 pilot:** [Official Trust](OFFICIAL-TRUST.md) is now the default. These advanced Organization Trust procedures remain available. Server-side unsigned bootstrap and distribution are blocked even for older Disabled/Audit profiles. First install via an independently verified local package; do not lower or remove endpoint trust to recover an update.
+
+Use a test instance and one disposable host per platform. Keep production on its previously verified baseline until your installation, upgrade and recovery tests pass. No external signing service, signing key or credentials are bundled. Do not copy a private key into the Patchplan tree, container or API.
 
 ## Trust boundaries
 
 Patchplan manages a release catalog. An independent administrator provisions host policy. The server verifies Ed25519 over the exact UTF-8 manifest string, file hashes, profile, platform, version and expiration. Linux uploads must match the running server build byte for byte. Windows binaries change during Authenticode signing. The server checks the signed manifest, script markers, runner version and embedded helper digest. Only Windows verifies Authenticode. Review the Windows build independently before signing. Neither a catalog entry nor a heartbeat attests to the installed code.
 
-The pilot uses a custom signed manifest. It does not implement TUF, remote attestation, independent signed revocation metadata, automatic certificate renewal or threshold cryptography. Two-person approval applies to the server workflow only. A compromised server can still schedule administrative jobs. Restrict its access. Protect the initial installation, system clock, registry and local files independently. User-context WinGet runs under the user and cannot defend against that user replacing their own launcher.
+The release catalog uses a custom signed manifest. The optional [TUF trust layer](TUF.md) in agent release 2.2.0 adds independently threshold-signed root and targets metadata, signed snapshot/timestamp metadata and signed target withdrawal; it does not provide remote attestation or automatic certificate renewal. Two-person approval in the server workflow remains distinct from TUF key thresholds. A compromised server can still schedule administrative jobs. Restrict its access. Protect the initial installation, system clock, registry and local files independently. User-context WinGet runs under the user and cannot defend against that user replacing their own launcher.
 
 ## 1. Create a test profile
 
@@ -20,7 +24,7 @@ openssl pkey -in "$keys/release.pem" -pubout -out "$keys/public.pem"
 node scripts/sign-release.mjs policy "$keys/public.pem" pilot > "$keys/policy.json"
 ```
 
-Transfer only policy.json to the server using a trusted route. Ensure the container user can read this public file. Start from the release source with the existing environment and persistent volume. Preserve any home or integration overrides already in use.
+Transfer only policy.json to the server using a trusted route. Ensure the container user can read this public file. Start from the release source with the existing environment and persistent volume. Preserve any integration overrides already in use.
 
 ```sh
 export PATCHPLAN_SIGNING_PUBLIC_POLICY=/etc/patchplan/policy.json
@@ -36,7 +40,7 @@ Alternatively mount a read-only public JSON file and set PATCHPLAN_SIGNING_POLIC
 | transition | Audit until deadline (Unix seconds), then enforced. |
 | enforced | Managed first installation only. No ordinary unsigned runtime offers. |
 
-Agent policy is separate. Start in audit. Older clients do not enforce policy. An enforced server setting alone cannot secure them. For two-person approval use Enterprise with two distinct, trusted identities. Home has one administrator.
+Agent policy is separate. Start in audit. Older clients do not enforce policy. An enforced server setting alone cannot secure them. For two-person approval use Enterprise with two distinct, trusted identities.
 
 Optional public policy example. Replace the placeholder with the generated base64 raw public key. The top-level profile is the default. Overrides use immutable host IDs from the JSON report. IDs cannot repeat. Profiles organize releases and do not provide tenant isolation.
 
@@ -65,7 +69,7 @@ node scripts/sign-release.mjs verify "$keys/signed.json" "$keys/policy.json"
 node scripts/sign-release.mjs unpack "$keys/signed.json" "$keys/policy.json" "$keys/verified"
 ```
 
-Use a single profile policy for offline verification. Unpack creates a new directory only. Keep verified files protected. Do not execute unsigned bootstrap downloaders to install a verified bundle. Import signed JSON → Verify → Publish. Publishing makes a version eligible under existing update settings. It does not force reinstall the same version. The manifest lifetime is 30 days. Renew before expiration. Use a newer server version to exercise a full signed upgrade from the current release.
+Use a single profile policy for offline verification. Unpack creates a new directory only. Keep verified files protected. Do not execute unsigned bootstrap downloaders to install a verified bundle. Import signed JSON → Verify → Publish. Publishing makes a version eligible under existing update settings. It does not force reinstall the same version. The manifest lifetime is 30 days. Renew before expiration. Use a newer agent version to exercise a full signed upgrade from the current release. For a TUF-required profile first follow the independently trusted bootstrap in [TUF deployment](TUF.md); existing local signature pins and approval requirements remain in effect.
 
 ## 3. Linux
 

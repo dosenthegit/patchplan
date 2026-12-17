@@ -16,19 +16,6 @@
     for (const button of document.querySelectorAll('[data-theme-toggle]')) {
       button.setAttribute('aria-pressed', String(dark));
     }
-    const actions = document.querySelector('body[data-home-sign-in] .top-options');
-    if (actions && !actions.querySelector('.sign-out')) {
-      const form = document.createElement('form');
-      form.className = 'sign-out';
-      form.method = 'post';
-      form.action = '/logout';
-      const button = document.createElement('button');
-      button.type = 'submit';
-      button.className = 'button';
-      button.textContent = 'Sign out';
-      form.append(button);
-      actions.append(form);
-    }
   }
 
   function apply() {

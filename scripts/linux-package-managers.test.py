@@ -13,6 +13,41 @@ runner = importlib.machinery.SourceFileLoader("runner", str(agents / "patchplan-
 
 
 class PackageManagers(unittest.TestCase):
+    def test_local_job_policy(self):
+        config = {"url":"https://example.test", "allowPatchAll":False}
+        job = {"action":"linux", "id":"12345678-1234-1234-1234-123456789012", "deadline":1234567890000}
+        self.assertFalse(runner.valid_job(job))
+        self.assertFalse(runner.permits_job(config,dict(job,packages=[])))
+        self.assertFalse(runner.permits_job(dict(config,allowPatch=True),dict(job,packages=["curl"])))
+        for change in ({"deadline":True},{"deadline":float("inf")},{"id":"-"*36},{"excluded":{}},{"action":"reboot"},{"packages":["curl-"]}):
+            self.assertFalse(runner.valid_job({**job,"packages":["curl"],**change}))
+        self.assertTrue(runner.valid_job(dict(job,action="reboot",packages=[])))
+        self.assertFalse(runner.permits_job(dict(config,allowPatch=False),dict(job,packages=["curl"])))
+
+    def test_local_command_boundary(self):
+        for command in [
+            ["apt-get", "-o", "APT::Update::Error-Mode=any", "update"],
+            ["apt-get", "-y", "-o", "Dpkg::Options::=--force-confold", "--no-remove", "--only-upgrade", "install", "--", "curl:amd64"],
+            ["dnf", "--exclude=curl", "-y", "--refresh", "upgrade", "--", "openssl"],
+            ["zypper", "--non-interactive", "--no-refresh", "update", "--", "curl"],
+            ["apk", "upgrade", "--", "curl"],
+        ]:
+            self.assertTrue(runner.allowed_patch_command(command), command)
+        for command in [
+            ["sh", "-c", "id"], ["apt-get", "-o", "APT::Update::Pre-Invoke::=id", "update"],
+            ["apt-get", "-y", "install", "curl"], ["apk", "upgrade", "--", "curl;id"],
+            ["dnf", "-y", "--refresh", "upgrade", "--allowerasing"],
+            ["zypper", "--non-interactive", "--no-refresh", "update", "--", "https://example.test/pkg.rpm"],
+        ]:
+            self.assertFalse(runner.allowed_patch_command(command), command)
+        self.assertFalse(runner.local_permits({"url":"http://localhost"}, "linux"))
+        self.assertFalse(runner.local_permits({"url":"https://example.test","allowPatch":False}, "linux"))
+        self.assertFalse(runner.local_permits({"url":"https://example.test"}, "shell"))
+        with patch.object(runner,"run") as command:
+            for names in [None, ["curl-"], ["--help"], ["a;id"]]:
+                self.assertEqual(runner.patch(names)["state"], "failed")
+            command.assert_not_called()
+
     def test_patch_result_is_bounded_for_agent_report_transport(self):
         value = runner.result("installed", "m" * 10000, "x" * 30000)
         self.assertLessEqual(len(value["message"].encode()), 5000)

@@ -1,0 +1,11 @@
+services:
+  workspace:
+    environment:
+      PATCHPLAN_SERVER_POLICY_FILE: /run/patchplan/server-policy.json
+    volumes:
+      - type: bind
+        source: ${PATCHPLAN_SERVER_POLICY:?Set the host path for the independently managed server policy}
+        target: /run/patchplan/server-policy.json
+        read_only: true
+        bind:
+          create_host_path: false
