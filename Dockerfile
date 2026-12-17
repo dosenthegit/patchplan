@@ -14,16 +14,16 @@ WORKDIR /src
 COPY package.json ./package.json
 COPY agents/go/go.mod ./go.mod
 COPY agents/go/main.go ./main.go
-COPY agents/go/main_test.go ./main_test.go
+COPY agents/go/*_test.go ./
 COPY agents/windows/go/ ./windows/
 RUN patchplan_version="$(sed -n 's/.*"agentVersion"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' package.json)" \
     && test -n "$patchplan_version" \
     && mkdir -p /out \
     && go test ./... \
-    && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.version=$patchplan_version" -o /out/patchplan-agent-linux-amd64 . \
-    && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.version=$patchplan_version" -o /out/patchplan-agent-linux-arm64 . \
+    && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath -ldflags="-s -w -X main.version=$patchplan_version" -o /out/patchplan-agent-linux-amd64 . \
+    && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -buildvcs=false -trimpath -ldflags="-s -w -X main.version=$patchplan_version" -o /out/patchplan-agent-linux-arm64 . \
     && cd windows \
-    && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/patchplan-windows-inventory.exe .
+    && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/patchplan-windows-inventory.exe .
 
 FROM ghcr.io/aquasecurity/trivy:0.77.0 AS trivy
 

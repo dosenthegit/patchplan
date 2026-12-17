@@ -1,4 +1,4 @@
-#Requires -Version 7
+#Requires -Version 7.4
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 Set-Location "$PSScriptRoot\..\.."
@@ -10,13 +10,13 @@ $env:GOARCH='amd64'
 $env:CGO_ENABLED='0'
 Push-Location agents/windows/go
 go test ./...
-go build -trimpath -o ../../go/build/patchplan-windows-inventory.exe .
+go build -buildvcs=false -trimpath -o ../../go/build/patchplan-windows-inventory.exe .
 Pop-Location
 foreach ($tool in 'guard','tuf') {
  Push-Location $tool
  go mod verify
  go test ./...
- go build -trimpath -o "../dist-native/trust-tools/patchplan-$tool.exe" .
+ go build -buildvcs=false -trimpath -o "../dist-native/trust-tools/patchplan-$tool.exe" .
  Pop-Location
 }
 foreach ($file in 'Configure-Guard.ps1','Uninstall-Runner.ps1') {Copy-Item "deployment/native/$file" dist-native/trust-tools}

@@ -7,6 +7,9 @@ on:
         default: false
 permissions:
   contents: read
+concurrency:
+  group: patchplan-native-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
   package:
     if: github.ref_type == 'tag' && github.ref_protected
@@ -25,6 +28,13 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           persist-credentials: false
+      - name: Validate release tag and independent signing configuration
+        run: >-
+          node -e "const fs=require('node:fs');const e=process.env;
+          if(e.RELEASE_TAG!=='v'+require('./package.json').agentVersion ||
+          !/^[a-zA-Z0-9_-]{1,48}$/.test(e.RELEASE_PROFILE||'') ||
+          !e.RELEASE_POLICY || !fs.statSync(e.RELEASE_POLICY).isFile())
+          throw Error('Release tag or independent signing policy is invalid')"
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - if: matrix.os == 'linux'
         env:

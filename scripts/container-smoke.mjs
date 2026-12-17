@@ -14,6 +14,7 @@ assert.equal(process.getuid(),1000,'The container must run as the unprivileged N
 assert.equal((await unauthenticated('/healthz')).status,204);
 assert.equal((await unauthenticated('/')).status,403);
 assert.equal((await unauthenticated('/api/workspace')).status,403);
+assert.equal((await unauthenticated('/api/workspace',{headers:{...gateway,'x-patchplan-gateway':'invalid'}})).status,403);
 assert.equal((await unauthenticated('/api/security',{headers:{'x-patchplan-gateway':gateway['x-patchplan-gateway']}})).status,401);
 assert.equal((await fetchLocal('/')).status,200);
 const security = await json('/api/security');
@@ -33,6 +34,11 @@ assert.equal(security.agentTrustProvider,'official');
 assert.equal((await json('/api/schedule/signing')).configured,false);
 for (const path of ['download','go-binary','go-stage'])assert.equal((await fetchLocal('/api/runner/'+path,{method:'POST'})).status,401);
 assert.equal((await fetchLocal('/api/runner/enroll',{method:'POST'})).status,401);
+// Public test certificate representing an identity verified by the isolated test gateway.
+const deviceCertificate="-----BEGIN CERTIFICATE-----\nMIIBoDCCAUWgAwIBAgIUHdG2Ra8YN1MYZkEqmgAi2/dWxNswCgYIKoZIzj0EAwIw\nGDEWMBQGA1UEAwwNYS5leGFtcGxlLm9yZzAeFw0yNjEyMTYxODIzNDlaFw0zNjEy\nMTMxODIzNDlaMBgxFjAUBgNVBAMMDWEuZXhhbXBsZS5vcmcwWTATBgcqhkjOPQIB\nBggqhkjOPQMBBwNCAARNXReCa/Dqyt63ZeeX2CuoxTDKKr6RxeeO49c4leU2asVY\nGmCIk/nod6jAobcPS1UOKMva1X4Fdi0iZoMcdQXQo20wazAdBgNVHQ4EFgQUTru2\nRnn832IlCYMZVcpGmv0D9wwwHwYDVR0jBBgwFoAUTru2Rnn832IlCYMZVcpGmv0D\n9wwwDwYDVR0TAQH/BAUwAwEB/zAYBgNVHREEETAPgg1hLmV4YW1wbGUub3JnMAoG\nCCqGSM49BAMCA0kAMEYCIQCw5YzbMORtz7H/eDJ8e+oNXw2a3Q8zQkwXxDLrLBzE\n6QIhANFH51rqa6cvjnFx0pZZq/jraBANBBYGF8pfF+dvey0V\n-----END CERTIFICATE-----\n";
+for (const path of ['download','go-binary','go-stage'])
+  assert.equal((await fetchLocal('/api/runner/'+path,{method:'POST',headers:{'x-patchplan-client-cert':encodeURIComponent(deviceCertificate)}})).status,410);
+
 assert.equal((await json('/api/demo/overview')).stats.total,24);
 const inventory = await json('/api/demo/inventory');
 assert.equal(inventory.hosts.length,24);
@@ -45,7 +51,7 @@ assert.match(scanPage,/id="scan-content"/);
 assert.match(scanPage,/src="\/vulnerabilities\.js(?:\?[^"]*)?"/);
 assert.match(await (await fetchLocal('/vulnerabilities.js')).text(),/Schedule scan/);
 assert.deepEqual((await json('/api/schedule/vulnerabilities')).hosts,[]);
-assert.equal((await unauthenticated('/api/schedule/vulnerabilities')).status,401);
+assert.equal((await unauthenticated('/api/schedule/vulnerabilities')).status,403);
 const sampleRuns=await json('/api/demo/schedules');
 assert.ok(sampleRuns.runs.length>0);
 assert.equal((await json('/api/schedule')).runs.length,0);

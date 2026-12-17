@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
 import { example, agentStatus } from './public/model.js';
@@ -123,7 +124,8 @@ function seed(time) {
   db.prepare('INSERT INTO rollout_workspace (id,revision,payload) VALUES (1,1,?)').run(JSON.stringify(workspace));
   let received=time;
   const ops=scheduler(db,()=>received);
-  const api=(path,body,token)=>ops.api(path,'POST',body,token?'Bearer '+token:undefined,new URLSearchParams());
+  // Demo identities exist only in this isolated in-memory database.
+  const api=(path,body,token,fingerprint)=>ops.api(path,'POST',body,token?'Bearer '+token:undefined,new URLSearchParams(),fingerprint,true);
   workspace.hosts.forEach((host,index)=>{
     const contact=agentStatus(host,workspace.threshold,time);
     if (contact==='Missing agent' || contact==='Unknown') return;
@@ -137,10 +139,11 @@ function seed(time) {
       const system={hostname:host.name,arch:'x86_64',cpu:'Intel Xeon Virtual CPU',cores:4+index%4,ram:16*2**30,
         diskName:host.os==='Windows'?'C:':'/',diskTotal:128*2**30,diskFree:(73+index%13)*2**30,
         ips:['192.0.2.'+(index+10)],boot:received-4*24*hour,...snapshot.system};
-      const code=api('/api/schedule/runner',{host:host.id,channel}).token;
-      const {token}=api('/api/runner/enroll',{channel},code);
+      const fingerprint=createHash('sha256').update('sample-device:'+host.id).digest('hex');
+      const code=api('/api/schedule/runner',{host:host.id,channel,fingerprint}).token;
+      const {token}=api('/api/runner/enroll',{channel},code,fingerprint);
       api('/api/runner/poll',{agentVersion:'3.0.0',inventory:{...snapshot,system,total:snapshot.updates.length,repoState:'ok',updateState:partial?'partial':'ok',
-        notes:partial?['This sample scan returned partial results.']:[]}},token);
+        notes:partial?['This sample scan returned partial results.']:[]}},token,fingerprint);
     }
   });
   const sampleScan=db.prepare('INSERT OR REPLACE INTO trivy_scan(host,received,result) VALUES(?,?,?)');

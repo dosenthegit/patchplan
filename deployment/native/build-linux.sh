@@ -6,7 +6,8 @@ v=$(node -p "require('./package.json').agentVersion")
 [[ "${RELEASE_TAG:?}" == "v$v" ]]
 mkdir -p agents/go/build
 mkdir signing-out
-mkdir -p dist-native/trust-tools
+mkdir dist-native
+mkdir dist-native/trust-tools
 for file in install-controller.sh configure-guard-linux.py uninstall-linux.py patchplan-agent; do
   install -m755 "deployment/native/$file" "dist-native/trust-tools/$file"
 done
@@ -16,9 +17,9 @@ done
 python3 scripts/native-route.test.py
 for arch in amd64 arm64; do
   target=linux-$arch
-  (cd agents/go && CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags="-s -w -X main.version=$v" -o "build/patchplan-agent-$target" .)
-  (cd guard && CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -o "../dist-native/trust-tools/patchplan-guard-$target" .)
-  (cd tuf && CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -o "../dist-native/trust-tools/patchplan-tuf-$target" .)
+  (cd agents/go && CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -buildvcs=false -trimpath -ldflags="-s -w -X main.version=$v" -o "build/patchplan-agent-$target" .)
+  (cd guard && CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -buildvcs=false -trimpath -o "../dist-native/trust-tools/patchplan-guard-$target" .)
+  (cd tuf && CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -buildvcs=false -trimpath -o "../dist-native/trust-tools/patchplan-tuf-$target" .)
   cli=scripts/sign-release.mjs
   d=signing-out/$target
   node "$cli" export "$target" "${RELEASE_PROFILE:?}" > "$d.json"

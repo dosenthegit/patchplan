@@ -45,6 +45,7 @@ if(op==='build'){
  run('docker',['build','-t',image,'.']);
  const id=run('docker',['image','inspect','--format','{{.Id}}',image],{stdio:['ignore','pipe','inherit']}).toString().trim();
  assert(/^sha256:[a-f0-9]{64}$/.test(id));
+ run('bash',['scripts/ci-verify-image.sh',id]);
  for(const target of targets){
   const b=run('docker',['run','--rm','--read-only','--network','none','--cap-drop','ALL','--security-opt','no-new-privileges',id,'node','scripts/official-release.mjs','export',target],{stdio:['ignore','pipe','inherit'],maxBuffer:50331648});
   write(join(out,target+'.candidate.json'),b);
@@ -56,7 +57,7 @@ if(op==='build'){
 }else if(op==='test'){
  run('npm',['run','build']);
  run('node',['--test','scripts/*.test.mjs'],{env:{...process.env,PATCHPLAN_TIMEZONE:'Etc/UTC'}});
- for(const name of ['linux-package-managers','native-route','local-guard-policy'])run('python3',['scripts/'+name+'.test.py']);
+ for(const name of ['linux-package-managers','native-route','local-guard-policy','ci-verify-image'])run('python3',['scripts/'+name+'.test.py']);
  for(const component of ['agents/go','agents/windows/go','guard','signer','tuf'])run('go',['test','./...'],{cwd:join(root,component)});
 }else if(op==='manifest'){
  const [file,dest]=args;write(dest,json(file).manifest);

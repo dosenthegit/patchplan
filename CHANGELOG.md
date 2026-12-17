@@ -2,6 +2,8 @@
 
 ## 3.0.0 — development candidate
 
+- Correct the Enterprise CI/CD gateway secret and image verification, restore isolated demo enrollment, and test exact image artifacts before publication. See [CI/CD verification](docs/CI-CD.md).
+
 - Enterprise-only deployment with mandatory gateway authentication and certificate-bound agent registration.
 Based on the supplied 2.2.2 server-security source archive. Not a stable baseline or a published release.
 

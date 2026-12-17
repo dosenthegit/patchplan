@@ -23,7 +23,7 @@
 !agents/go/
 !agents/go/go.mod
 !agents/go/main.go
-!agents/go/main_test.go
+!agents/go/*_test.go
 !agents/go/patchplan-agent-go.openrc
 !agents/go/patchplan-agent-go.service
 !agents/go/patchplan-agent-go.timer

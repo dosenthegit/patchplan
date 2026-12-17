@@ -6,6 +6,8 @@ test('Only Enterprise is accepted, even when a gateway secret exists',()=>{
   assert.equal(securityMode(),'enterprise');
   for(const mode of ['home','lab','', 'unknown'])assert.throws(()=>securityMode(mode),/enterprise/);
   assert.throws(()=>security(null,{}),/gateway secret/);
+  for(const secret of ['a'.repeat(48),'a'.repeat(63),'a'.repeat(65),'z'.repeat(64)])
+    assert.throws(()=>security(null,{PATCHPLAN_GATEWAY_SECRET:secret}),/gateway secret/);
 });
 test('Gateway proof, HTTPS, roles and verified device identities are mandatory',t=>{
   const db=new DatabaseSync(':memory:');

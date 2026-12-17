@@ -12,5 +12,5 @@ patchplan_version=$(sed -n 's/.*"agentVersion"[[:space:]]*:[[:space:]]*"\([^"]*\
 [ -n "$patchplan_version" ] || { echo 'Could not read the Patchplan version from package.json.' >&2; exit 2; }
 go test ./...
 mkdir -p build
-CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w -X main.version=$patchplan_version" -o "build/patchplan-agent-linux-$arch" .
+CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -buildvcs=false -trimpath -ldflags="-s -w -X main.version=$patchplan_version" -o "build/patchplan-agent-linux-$arch" .
 sha256sum "build/patchplan-agent-linux-$arch"
