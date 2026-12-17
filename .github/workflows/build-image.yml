@@ -169,7 +169,7 @@ jobs:
             --tag patchplan:ci .
           runner="patchplan-smoke-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           trap 'docker rm -f "$runner" >/dev/null 2>&1 || true' EXIT
-          export PATCHPLAN_GATEWAY_SECRET="$(openssl rand -hex 24)"
+          export PATCHPLAN_GATEWAY_SECRET="$(openssl rand -hex 32)"
           docker run -d --name "$runner" --network none --read-only --cap-drop ALL \
             --security-opt no-new-privileges \
             --tmpfs /data:rw,nosuid,nodev,uid=1000,gid=1000,mode=0750 \
