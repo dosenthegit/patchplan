@@ -10,7 +10,7 @@
     "start": "node server.mjs"
   },
   "dependencies": {
-    "nodemailer": "^10.6.7",
+    "nodemailer": "^11.1.0",
     "pdf-lib": "^1.17.1"
   }
 }
